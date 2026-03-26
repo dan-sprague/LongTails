@@ -119,13 +119,19 @@ struct DoseResponseModel
     baseline::BaselineSpec
     dose::DoseSpec
     edges::Vector{Tuple{Symbol, Symbol, Symbol}}  # (from, mechanism, to)
+    reference::Union{Symbol, Nothing}              # control construct name
+    targets::Dict{Symbol, Symbol}                  # mechanism => target gene name
 end
 
 function Base.show(io::IO, m::DoseResponseModel)
     println(io, "DoseResponseModel")
+    if !isnothing(m.reference)
+        println(io, "  Reference: $(m.reference)")
+    end
     println(io, "  Causal structure:")
     for (from, mech, to) in m.edges
-        println(io, "    $from → $mech → $to")
+        target_str = haskey(m.targets, mech) ? " (target: $(m.targets[mech]))" : ""
+        println(io, "    $from → $mech → $to$target_str")
     end
     println(io, "  Mechanisms:")
     for mech in m.mechanisms

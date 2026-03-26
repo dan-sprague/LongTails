@@ -151,27 +151,85 @@ function fit(model::DoseResponseModel, counts::Matrix{<:Real}, design;
     ld_sparse = log_doses[sparse_idx]
     X_sparse = X[sparse_idx, :]
 
-    # --- Null model ---
-    # With reference: null = reference curve + offset (no dose slope)
+    # --- Null model (matching original Python code) ---
+    # With reference: null = log(ref) + offset + slope * log_dose
+    #   Optimize with weak prior (for stability), report DATA LL only.
+    #   BIC handles parameter count difference vs sigmoid.
     # Without reference: null = constant mean
+    #
+    # Slope regularization prior: σ derived from dose range so it's barely informative.
+    # σ_slope = 10 * log(2) / dose_range  (allows ~10× a doubling across doses)
     null_lls = Vector{Float64}(undef, n_genes)
-    @threads for j in 1:n_genes
-        gene_mask[j] || (null_lls[j] = -Inf; continue)
-        counts_j = K_sparse[:, j]
+    # Per-gene null baseline: log(ref) + offset (shared with sigmoid model)
+    null_offsets = zeros(n_genes)
 
-        if !isnothing(log_ref_means)
+    if !isnothing(log_ref_means)
+        dose_range = maximum(ld_sparse) - minimum(ld_sparse)
+        σ_slope = max(10.0 * log(2.0) / max(dose_range, 1.0), 0.1)
+        @printf("  Null model: log(ref) + offset + slope*dose (σ_slope=%.3f)\n", σ_slope)
+        println("  Sigmoid model: log(ref) + SAME offset + sigmoid(dose)")
+
+        n_s = n_sparse_samples
+        max_threads = max(nthreads(), Threads.maxthreadid())
+        null_workspaces = [LBFGSWorkspace(2, 5) for _ in 1:max_threads]
+
+        @threads for j in 1:n_genes
+            gene_mask[j] || (null_lls[j] = -Inf; continue)
+            counts_j = K_sparse[:, j]
             ref_j = log_ref_means[j, sparse_idx]
-            total_k = sum(counts_j[i] / sf_sparse[i] for i in 1:n_sparse_samples)
-            total_ref = sum(exp(ref_j[i]) for i in 1:n_sparse_samples)
-            offset = log(max(total_k / max(total_ref, 1e-10), 0.01))
+            α_j = α[j]
+
+            # LS warm start
+            sx = 0.0; sy = 0.0; sxx = 0.0; sxy = 0.0
+            for i in 1:n_s
+                yi = log(max(counts_j[i] / sf_sparse[i], 0.5)) - ref_j[i]
+                xi = ld_sparse[i]
+                sx += xi; sy += yi; sxx += xi*xi; sxy += xi*yi
+            end
+            denom = n_s * sxx - sx * sx
+            init_slope = abs(denom) > 1e-10 ? (n_s * sxy - sx * sy) / denom : 0.0
+            init_offset = (sy - init_slope * sx) / n_s
+
+            tid = threadid()
+            ws = null_workspaces[tid]
+            x = Float64[init_offset, init_slope]
+
+            fg! = (g, p) -> begin
+                off, sl = p
+                ll = 0.0; dll_o = 0.0; dll_s = 0.0
+                for i in 1:n_s
+                    μ = max(exp(ref_j[i] + off + sl * ld_sparse[i]) * sf_sparse[i], 1e-10)
+                    ll += nb_logpmf(counts_j[i], μ, α_j)
+                    if g !== nothing
+                        ϕ = 1.0 / max(α_j, 1e-8)
+                        r = ϕ * (counts_j[i] - μ) / (ϕ + μ)
+                        dll_o += r; dll_s += r * ld_sparse[i]
+                    end
+                end
+                lp = -0.5 * (off / 1.0)^2 - 0.5 * (sl / σ_slope)^2
+                if g !== nothing
+                    g[1] = -(dll_o - off / 1.0)
+                    g[2] = -(dll_s - sl / σ_slope^2)
+                end
+                return -(ll + lp)
+            end
+            lbfgs!(fg!, x, ws; maxiter=30, gtol=1e-4)
+
+            null_offsets[j] = x[1]  # save offset for sigmoid to share
+
+            # Report data LL (no prior) for fair comparison with sigmoid data LL
+            off_opt, sl_opt = x
             ll = 0.0
-            for i in 1:n_sparse_samples
-                μ = max(exp(ref_j[i] + offset) * sf_sparse[i], 1e-10)
-                ll += nb_logpmf(counts_j[i], μ, α[j])
+            for i in 1:n_s
+                μ = max(exp(ref_j[i] + off_opt + sl_opt * ld_sparse[i]) * sf_sparse[i], 1e-10)
+                ll += nb_logpmf(counts_j[i], μ, α_j)
             end
             null_lls[j] = ll
-        else
-            null_lls[j] = null_loglik(counts_j, sf_sparse, 1.0 / max(α[j], 1e-8))
+        end
+    else
+        @threads for j in 1:n_genes
+            gene_mask[j] || (null_lls[j] = -Inf; continue)
+            null_lls[j] = null_loglik(K_sparse[:, j], sf_sparse, 1.0 / max(α[j], 1e-8))
         end
     end
 
@@ -217,7 +275,8 @@ function fit(model::DoseResponseModel, counts::Matrix{<:Real}, design;
         result = _fit_k_components(K_sparse, X_sparse, ld_sparse, sf_sparse, α,
                                     gene_mask, null_lls, hypers_try, n_em, n_lbfgs,
                                     n_sparse_samples, n_genes, P,
-                                    log_ref_means, sparse_idx)
+                                    log_ref_means, sparse_idx;
+                                    null_offsets=null_offsets)
         println(@sprintf("  K=%d BIC=%.1f", K_try, result.bic))
 
         if result.bic < best_bic
@@ -426,54 +485,94 @@ _std(x) = (n = length(x); n <= 1 ? 0.0 : (m = sum(x)/n; sqrt(sum((xi-m)^2 for xi
 
 function _fit_k_components(K_counts, X, log_doses, sf, α, gene_mask, null_lls,
                             init_hypers, n_em, n_lbfgs, n_samples, n_genes, P,
-                            log_ref_means, sparse_idx)
+                            log_ref_means, sparse_idx;
+                            null_offsets::Vector{Float64}=zeros(0))
     K_comp = length(init_hypers)
-    active_masks = [trues(n_samples)]
-    n_params = param_length(P, 1)
-    bic_penalty = 0.5 * 3.0 * log(n_samples)
     n_pass = sum(gene_mask)
+    has_ref = !isnothing(log_ref_means) && length(null_offsets) == n_genes
+
+    # Sigmoid params: 3 (emax, z_ec50, z_hill) — offset is shared from null
+    n_sig_params = 3
 
     hypers_all = [copy(h) for h in init_hypers]
     π_est = fill(0.01, K_comp)
 
-    gene_params_all = [zeros(n_genes, n_params) for _ in 1:K_comp]
-    for k in 1:K_comp, j in 1:n_genes
-        gene_params_all[k][j, 1] = log(max(sum(K_counts[i, j] / sf[i] for i in 1:n_samples) / n_samples, 0.1))
-    end
-
+    # Per-gene sigmoid params: [emax, z_ec50, z_hill]
+    gene_params_all = [zeros(n_genes, n_sig_params) for _ in 1:K_comp]
     comp_lls = [fill(-Inf, n_genes) for _ in 1:K_comp]
     pips = zeros(n_genes, K_comp)
 
     max_threads = max(nthreads(), Threads.maxthreadid())
-    workspaces = [LBFGSWorkspace(n_params, 5) for _ in 1:max_threads]
+    workspaces = [LBFGSWorkspace(n_sig_params, 5) for _ in 1:max_threads]
 
     for em_iter in 1:n_em
         for k in 1:K_comp
-            hypers_mat_k = reshape(hypers_all[k], 1, 4)
+            mu_ec50_k = hypers_all[k][1]; sig_ec50_k = hypers_all[k][2]
+            mu_lh_k = hypers_all[k][3]; sig_lh_k = hypers_all[k][4]
+
             @threads for j in 1:n_genes
                 gene_mask[j] || continue
                 tid = threadid()
                 ws = workspaces[tid]
-                x = gene_params_all[k][j, :]
+                x = gene_params_all[k][j, :]  # [emax, z_ec50, z_hill]
                 counts_j = K_counts[:, j]
-                ϕ = 1.0 / max(α[j], 1e-8)
+                α_j = α[j]
+                off_j = has_ref ? null_offsets[j] : 0.0
 
-                # Reference baseline if available
-                X_fit = if !isnothing(log_ref_means)
-                    Xj = copy(X)
+                # Build per-sample baseline: log(ref) + offset (fixed from null)
+                base = Vector{Float64}(undef, n_samples)
+                if has_ref
                     ref_j = log_ref_means[j, sparse_idx]
-                    for i in 1:n_samples; Xj[i, 1] = ref_j[i]; end
-                    Xj
+                    for i in 1:n_samples; base[i] = ref_j[i] + off_j; end
                 else
-                    X
+                    bm = log(max(sum(counts_j[i] / sf[i] for i in 1:n_samples) / n_samples, 0.1))
+                    for i in 1:n_samples; base[i] = bm; end
                 end
 
-                fg! = (g, p) -> gene_neglogpost_fg!(true, g, p, counts_j, X_fit, log_doses, sf, ϕ,
-                                                     hypers_mat_k, active_masks)
+                # fg! for 3-param sigmoid: log(μ) = base + emax * sigmoid(hill*(dose-ec50))
+                fg! = (g, p) -> begin
+                    emax, z_e, z_h = p
+                    logec50 = mu_ec50_k + sig_ec50_k * z_e
+                    hill = exp(mu_lh_k + sig_lh_k * z_h)
+
+                    ll = 0.0; de = 0.0; dze = 0.0; dzh = 0.0
+                    for i in 1:n_samples
+                        frac = _sigmoid(hill * (log_doses[i] - logec50))
+                        log_mu = base[i] + emax * frac
+                        μ = max(exp(log_mu) * sf[i], 1e-10)
+                        ll += nb_logpmf(counts_j[i], μ, α_j)
+                        if g !== nothing
+                            ϕ = 1.0 / max(α_j, 1e-8)
+                            r = ϕ * (counts_j[i] - μ) / (ϕ + μ)
+                            dfrac = frac * (1.0 - frac)
+                            de += r * frac
+                            dze += r * emax * dfrac * (-hill) * sig_ec50_k
+                            dzh += r * emax * dfrac * (log_doses[i] - logec50) * hill * sig_lh_k
+                        end
+                    end
+                    lp = -0.5*(emax/1.5)^2 - 0.5*z_e^2 - 0.5*z_h^2
+                    if g !== nothing
+                        g[1] = -(de - emax/2.25)
+                        g[2] = -(dze - z_e)
+                        g[3] = -(dzh - z_h)
+                    end
+                    return -(ll + lp)
+                end
+
                 lbfgs!(fg!, x, ws; maxiter=n_lbfgs, gtol=1e-4)
                 gene_params_all[k][j, :] .= x
-                comp_lls[k][j] = sigmoid_data_loglik(x, counts_j, X_fit, log_doses, sf, ϕ,
-                                                      hypers_mat_k, active_masks)
+
+                # Data LL (no prior) for PIP
+                emax, z_e, z_h = x
+                logec50 = mu_ec50_k + sig_ec50_k * z_e
+                hill = exp(mu_lh_k + sig_lh_k * z_h)
+                dll = 0.0
+                for i in 1:n_samples
+                    frac = _sigmoid(hill * (log_doses[i] - logec50))
+                    μ = max(exp(base[i] + emax * frac) * sf[i], 1e-10)
+                    dll += nb_logpmf(counts_j[i], μ, α_j)
+                end
+                comp_lls[k][j] = dll
             end
         end
 
@@ -483,38 +582,43 @@ function _fit_k_components(K_counts, X, log_doses, sf, α, gene_mask, null_lls,
             log_ws = Vector{Float64}(undef, K_comp + 1)
             log_ws[1] = log(max(1.0 - sum(π_est), 1e-30)) + null_lls[j]
             for k in 1:K_comp
-                log_ws[k+1] = log(max(π_est[k], 1e-30)) + comp_lls[k][j] - bic_penalty
+                log_ws[k+1] = log(max(π_est[k], 1e-30)) + comp_lls[k][j]
             end
             mx = maximum(log_ws)
             ld = mx + log(sum(exp(lw - mx) for lw in log_ws))
             for k in 1:K_comp; pips[j, k] = exp(log_ws[k+1] - ld); end
         end
 
-        # M-step
+        # M-step (3-param sigmoid: emax=1, z_ec50=2, z_hill=3)
         for k in 1:K_comp
             wt = 0.0; me = 0.0; mh = 0.0
             for j in 1:n_genes
                 gene_mask[j] || continue
                 w = pips[j, k]; wt += w
-                me += w * (hypers_all[k][1] + hypers_all[k][2] * gene_params_all[k][j, P+2])
-                mh += w * (hypers_all[k][3] + hypers_all[k][4] * gene_params_all[k][j, P+3])
+                me += w * (hypers_all[k][1] + hypers_all[k][2] * gene_params_all[k][j, 2])
+                mh += w * (hypers_all[k][3] + hypers_all[k][4] * gene_params_all[k][j, 3])
             end
             wt = max(wt, 1e-10)
             nme = me/wt; nmh = mh/wt
+            # Clamp EC50 to interior of dose range
+            sorted_doses = sort(unique(log_doses))
+            n_ud = length(sorted_doses)
+            nme = clamp(nme, n_ud >= 2 ? sorted_doses[2] : sorted_doses[1],
+                              n_ud >= 2 ? sorted_doses[end-1] : sorted_doses[end])
             ve = 0.0; vh = 0.0
             for j in 1:n_genes
                 gene_mask[j] || continue
                 w = pips[j, k]/wt
-                ve += w * (hypers_all[k][1] + hypers_all[k][2]*gene_params_all[k][j, P+2] - nme)^2
-                vh += w * (hypers_all[k][3] + hypers_all[k][4]*gene_params_all[k][j, P+3] - nmh)^2
+                ve += w * (hypers_all[k][1] + hypers_all[k][2]*gene_params_all[k][j, 2] - nme)^2
+                vh += w * (hypers_all[k][3] + hypers_all[k][4]*gene_params_all[k][j, 3] - nmh)^2
             end
             nse = clamp(sqrt(ve), 0.2, 3.0); nsh = clamp(sqrt(vh), 0.1, 1.5)
             for j in 1:n_genes
                 gene_mask[j] || continue
-                oe = hypers_all[k][1] + hypers_all[k][2]*gene_params_all[k][j, P+2]
-                oh = hypers_all[k][3] + hypers_all[k][4]*gene_params_all[k][j, P+3]
-                gene_params_all[k][j, P+2] = (oe - nme)/nse
-                gene_params_all[k][j, P+3] = (oh - nmh)/nsh
+                oe = hypers_all[k][1] + hypers_all[k][2]*gene_params_all[k][j, 2]
+                oh = hypers_all[k][3] + hypers_all[k][4]*gene_params_all[k][j, 3]
+                gene_params_all[k][j, 2] = (oe - nme)/nse
+                gene_params_all[k][j, 3] = (oh - nmh)/nsh
             end
             hypers_all[k] = [nme, nse, nmh, nsh]
             π_est[k] = clamp((wt + 1.0) / (n_pass + n_pass + 1.0), 1e-6, 0.5)
