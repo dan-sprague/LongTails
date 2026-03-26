@@ -1,5 +1,38 @@
 module LongTails
 
-greet() = print("Hello World!")
+using LinearAlgebra: qr, Diagonal, cholesky, diag, dot, I
+using Random: AbstractRNG, randn, rand, MersenneTwister
+using Printf: @printf, @sprintf
+using Base.Threads: @threads, nthreads, threadid
+
+# Core math (no external deps)
+include("specfun.jl")
+include("math.jl")
+include("negbin.jl")
+include("lbfgs.jl")
+
+# DESeq2 pipeline
+include("size_factors.jl")
+include("dispersion.jl")
+
+# Causal dose-response layer
+include("causal/types.jl")
+include("causal/dsl.jl")
+include("causal/check.jl")
+include("causal/likelihood.jl")
+include("causal/fit.jl")
+
+# Public API — DESeq2
+export estimate_size_factors, estimate_dispersions
+export dispersion_mom, estimate_dispersions_gene
+export fit_dispersion_trend, estimate_dispersions_map
+
+# Public API — Causal DSL
+export @doseresponse, check
+export Sparse, Dense, Hierarchical, PerGene
+export DoseResponseModel, FitResult
+
+# Public API — L-BFGS
+export LBFGSWorkspace, lbfgs!
 
 end # module LongTails

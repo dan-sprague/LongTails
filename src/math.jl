@@ -1,28 +1,56 @@
+# =============================================================================
+# Minimal math utilities — no StatsBase dependency
+# =============================================================================
 
-"""
-    normalize(X)
-
-Normalizes the columns of a matrix by dividing each column by the geometric mean of the row. Equivalent to DESeq2's median-of-ratios normalization.
-"""
-function factors(X)
-    map(median,eachcol(X ./ map(geomean,eachcol(X))))
+"""Geometric mean of a vector (of positive values)."""
+function geomean(x::AbstractVector{<:Real})
+    n = length(x)
+    n == 0 && return 0.0
+    exp(sum(log ∘ Float64, x) / n)
 end
 
-
-meancount(t,X) = transpose(X) * t 
-
-function method_of_moments(x::LongTailsDataSet)
-    xim = mean(1 ./ nf(x))
-    mu,var = μ(x), σ²(x)
-    
-    @. max((var - mu) / mu^2,1e-4)
+"""Median (allocates a sorted copy)."""
+function _median(x::AbstractVector{<:Real})
+    n = length(x)
+    n == 0 && return 0.0
+    s = sort(collect(Float64, x))
+    if isodd(n)
+        return s[(n + 1) ÷ 2]
+    else
+        h = n ÷ 2
+        return (s[h] + s[h + 1]) / 2
+    end
 end
 
-function linear_μ(data::LongTailsDataSet;expanded = false)
-    QR = qr(designMatrix(data;expanded=expanded))
-    QR \ counts(data;norm=true)
-
+"""Log geometric mean, treating zeros as missing. Returns -Inf if all zero."""
+function log_geomean_nonzero(x::AbstractVector{<:Real})
+    s = 0.0
+    n = length(x)
+    n == 0 && return -Inf
+    for xi in x
+        if xi > 0
+            s += log(Float64(xi))
+        end
+    end
+    s / n
 end
 
+"""Column means of a matrix (samples × genes)."""
+function _colmeans(X::AbstractMatrix{<:Real})
+    n = size(X, 1)
+    Float64[sum(view(X, :, j)) / n for j in 1:size(X, 2)]
+end
 
+"""Column variances (sample variance, n-1 denominator)."""
+function _colvariances(X::AbstractMatrix{<:Real})
+    n = size(X, 1)
+    n <= 1 && return zeros(size(X, 2))
+    means = _colmeans(X)
+    Float64[sum((X[i, j] - means[j])^2 for i in 1:n) / (n - 1) for j in 1:size(X, 2)]
+end
 
+"""Row means of a matrix."""
+function _rowmeans(X::AbstractMatrix{<:Real})
+    m = size(X, 2)
+    Float64[sum(view(X, i, :)) / m for i in 1:size(X, 1)]
+end
