@@ -5,6 +5,7 @@
 # =============================================================================
 
 @inline _sigmoid(x) = one(x) / (one(x) + exp(-x))
+@inline _softplus(x) = x > 30 ? x : log(one(x) + exp(x))
 
 # NB logpmf using our _loggamma (type-generic for ForwardDiff)
 @inline function _nb_logpmf_causal(k, mu, phi)
