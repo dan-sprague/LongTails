@@ -151,95 +151,54 @@ function fit(model::DoseResponseModel, counts::Matrix{<:Real}, design;
     ld_sparse = log_doses[sparse_idx]
     X_sparse = X[sparse_idx, :]
 
-    # --- Null model for sparse samples ---
-    # With reference: null = log(ref) + offset + slope * log_dose
-    #   slope absorbs linear construct drift / imperfect subtraction
-    #   slope prior estimated empirically from all genes (DESeq2-style)
+    # --- Null model ---
+    # With reference: null = reference curve + offset (no dose slope)
     # Without reference: null = constant mean
     null_lls = Vector{Float64}(undef, n_genes)
+    @threads for j in 1:n_genes
+        gene_mask[j] || (null_lls[j] = -Inf; continue)
+        counts_j = K_sparse[:, j]
 
-    if !isnothing(log_ref_means)
-        # Step 1: Fit offset + slope to ALL genes → estimate slope prior from data
-        all_slopes = Vector{Float64}(undef, n_genes)
-        all_offsets = Vector{Float64}(undef, n_genes)
-        n_s = n_sparse_samples
-
-        for j in 1:n_genes
-            if !gene_mask[j]
-                all_slopes[j] = 0.0; all_offsets[j] = 0.0; continue
-            end
-            counts_j = K_sparse[:, j]
+        if !isnothing(log_ref_means)
             ref_j = log_ref_means[j, sparse_idx]
-
-            sx = 0.0; sy = 0.0; sxx = 0.0; sxy = 0.0
-            for i in 1:n_s
-                yi = log(max(counts_j[i] / sf_sparse[i], 0.5)) - ref_j[i]
-                xi = ld_sparse[i]
-                sx += xi; sy += yi; sxx += xi * xi; sxy += xi * yi
-            end
-            denom = n_s * sxx - sx * sx
-            if abs(denom) > 1e-10
-                all_slopes[j] = (n_s * sxy - sx * sy) / denom
-                all_offsets[j] = (sy - all_slopes[j] * sx) / n_s
-            else
-                all_slopes[j] = 0.0
-                all_offsets[j] = sy / n_s
-            end
-        end
-
-        # Step 2: Estimate slope prior from the bulk of the distribution
-        # Use MAD (robust to outliers from real dose-responsive genes)
-        valid_slopes = [all_slopes[j] for j in 1:n_genes if gene_mask[j]]
-        med_slope = _median(valid_slopes)
-        abs_devs = [abs(s - med_slope) for s in valid_slopes]
-        mad_slope = _median(abs_devs) * 1.4826  # MAD → σ estimate
-        σ_slope = max(mad_slope, 0.01)  # floor to prevent degenerate prior
-
-        @printf("  Slope prior: σ = %.4f (median = %.4f, MAD-σ = %.4f)\n",
-                σ_slope, med_slope, mad_slope)
-
-        # Step 3: Compute null LL with empirical slope prior
-        @threads for j in 1:n_genes
-            gene_mask[j] || (null_lls[j] = -Inf; continue)
-            counts_j = K_sparse[:, j]
-            ref_j = log_ref_means[j, sparse_idx]
-
-            offset = all_offsets[j]
-            slope = all_slopes[j]
-
+            total_k = sum(counts_j[i] / sf_sparse[i] for i in 1:n_sparse_samples)
+            total_ref = sum(exp(ref_j[i]) for i in 1:n_sparse_samples)
+            offset = log(max(total_k / max(total_ref, 1e-10), 0.01))
             ll = 0.0
-            for i in 1:n_s
-                μ = max(exp(ref_j[i] + offset + slope * ld_sparse[i]) * sf_sparse[i], 1e-10)
+            for i in 1:n_sparse_samples
+                μ = max(exp(ref_j[i] + offset) * sf_sparse[i], 1e-10)
                 ll += nb_logpmf(counts_j[i], μ, α[j])
             end
-            # Empirical prior penalty on slope
-            ll += -0.5 * ((slope - med_slope) / σ_slope)^2
             null_lls[j] = ll
-        end
-    else
-        @threads for j in 1:n_genes
-            gene_mask[j] || (null_lls[j] = -Inf; continue)
-            null_lls[j] = null_loglik(K_sparse[:, j], sf_sparse, 1.0 / max(α[j], 1e-8))
+        else
+            null_lls[j] = null_loglik(counts_j, sf_sparse, 1.0 / max(α[j], 1e-8))
         end
     end
 
-    # --- Screen and auto-K for sparse components ---
-    println("\n--- Per-gene sigmoid screen ---")
+    # --- Screen for K initialization only (not for gene filtering) ---
+    # Fit quick independent sigmoids to find kinetic clusters → seed K
+    # But ALL genes go into the EM — PIP BIC penalty handles specificity.
+    println("\n--- Sigmoid screen (for K initialization) ---")
     screen = _screen_genes(K_sparse, X_sparse, ld_sparse, sf_sparse, α, gene_mask, null_lls,
                             n_sparse_samples, n_genes, P, n_lbfgs, log_ref_means, sparse_idx)
 
     n_hit = count(screen.is_hit)
-    println("  $(n_hit) / $n_pass genes pass sigmoid BIC screen")
+    println("  $(n_hit) / $n_pass genes pass BIC (used for K estimation only)")
 
-    init_hypers = _cluster_screen_hits(screen, max_components)
+    if n_hit >= 3
+        init_hypers = _cluster_screen_hits(screen, max_components)
+    else
+        init_hypers = [Float64[_median(ld_sparse), 1.0, 0.0, 0.3, 1.0]]
+    end
+
     K_init = length(init_hypers)
-    println("  Clustering → K=$K_init component(s)")
+    println("  K estimate: $K_init")
     for (k, h) in enumerate(init_hypers)
         @printf("    Component %d: EC50≈%.0f, Hill≈%.2f (n=%d)\n",
                 k, 2^h[1]-1, exp(h[3]), round(Int, h[5]))
     end
 
-    # --- Fit candidates around K_init ---
+    # --- Fit ALL genes (not just screen hits) with K_init ± 1 ---
     candidates = Int[]
     K_init > 1 && push!(candidates, K_init - 1)
     push!(candidates, K_init)
@@ -254,7 +213,7 @@ function fit(model::DoseResponseModel, counts::Matrix{<:Real}, design;
             h = copy(hypers_try[end]); h[1] += 2.0; push!(hypers_try, h)
         end
 
-        println("\n--- Fitting K=$K_try ---")
+        println("\n--- Fitting K=$K_try (all $n_pass genes) ---")
         result = _fit_k_components(K_sparse, X_sparse, ld_sparse, sf_sparse, α,
                                     gene_mask, null_lls, hypers_try, n_em, n_lbfgs,
                                     n_sparse_samples, n_genes, P,
