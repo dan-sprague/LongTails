@@ -35,6 +35,20 @@ function load_expression()
 end
 
 function load_dispersions()
+    # Prefer categorical-dose dispersions (replicate-only variance)
+    new_path = joinpath(dirname(@__DIR__), "benchmark", "pmjtdj_deseq2_dispersions.csv")
+    if isfile(new_path)
+        println("Loading dispersions: $new_path")
+        disp = Dict{String, Float64}()
+        for line in readlines(new_path)[2:end]
+            parts = split(replace(line, "\"" => ""), ',')
+            length(parts) >= 3 || continue
+            v = tryparse(Float64, parts[3])
+            !isnothing(v) && isfinite(v) && (disp[parts[1]] = v)
+        end
+        return disp
+    end
+    # Fallback: old dispersions
     path = joinpath(ANALYSIS_DIR, "pmjtdj_dispersions.csv")
     disp = Dict{String, Float64}()
     for line in readlines(path)[2:end]

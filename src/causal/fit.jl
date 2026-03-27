@@ -1,11 +1,11 @@
 # =============================================================================
-# fit(model, counts, design) — target-anchored spike-and-slab
+# fit(model, counts, design) — multi-component spike-and-slab
 #
-# 1. If model.reference: separate ref/active samples, compute ref means
-# 2. If model.targets: fit target gene → anchor EC50/Hill from data
-# 3. Null: offset + slope (Adam 100 steps), report data LL
-# 4. Sigmoid: offset + sigmoid (Adam 200 steps), hierarchical prior
-# 5. EM with target-anchored M-step
+# 1. Preprocessing: separate ref/active, sf, dispersions, filter
+# 2. Target anchor: EC50/Hill from target gene ratio crossing
+# 3. Null fit: MOM offset (closed-form), compute null LLs
+# 4. EM: L-BFGS E-step, BIC-penalized PIPs, hierarchical M-step
+# 5. BIC-driven K selection
 # =============================================================================
 
 using Base.Threads: @threads, nthreads, threadid
@@ -15,58 +15,51 @@ using Base.Threads: @threads, nthreads, threadid
 # =============================================================================
 
 struct FitResult
-    pips::Vector{Float64}
-    gene_params::Matrix{Float64}   # n_genes × 4 (offset, raw_emax, z_ec50, z_hill)
-    hypers::Vector{Float64}        # [mu_ec50, sig_ec50, mu_loghill, sig_loghill]
-    pi_estimate::Float64
-    dispersions::Vector{Float64}
+    pips::Matrix{Float64}                  # n_genes × K
+    gene_offsets::Vector{Float64}          # n_genes (shared across components)
+    gene_params::Vector{Matrix{Float64}}   # K-vector; each nf × 3 [emax, log_ec50, log_hill]
+    hypers::Vector{Vector{Float64}}        # K-vector; each [μ_ec50, σ_ec50, μ_hill, σ_hill, μ_emax, σ_emax]
+    offset_prior::Tuple{Float64,Float64}   # (μ_offset, σ_offset) from MOM
+    pi_estimates::Vector{Float64}          # K-vector
+    n_components::Int
+    dispersions::Vector{Float64}           # phi (not α)
     size_factors_active::Vector{Float64}
     base_means::Vector{Float64}
     gene_mask::BitVector
     gene_names::Vector{String}
     null_lls::Vector{Float64}
-    sig_lls::Vector{Float64}
-    target_ec50::Float64           # log2 scale
-    target_hill::Float64           # log scale
+    sig_lls::Vector{Float64}               # full-model data LL per gene
+    target_ec50::Float64                   # log2 scale
+    target_hill::Float64                   # log scale
+    bic::Float64
 end
 
 function Base.show(io::IO, r::FitResult)
-    n_pass = sum(r.gene_mask); n_sig = count(>(0.5), r.pips)
-    @printf(io, "FitResult (%d genes, %d with PIP>0.5)\n", n_pass, n_sig)
-    @printf(io, "  EC50 ≈ %.0f, Hill ≈ %.2f, π = %.5f\n",
-            2^r.hypers[1]-1, exp(r.hypers[3]), r.pi_estimate)
+    n_pass = sum(r.gene_mask)
+    total_pip = vec(1.0 .- prod(1.0 .- r.pips, dims=2))
+    n_sig = count(>(0.5), total_pip)
+    @printf(io, "FitResult (%d genes, %d components, %d with PIP>0.5, BIC=%.1f)\n",
+            n_pass, r.n_components, n_sig, r.bic)
+    for k in 1:r.n_components
+        h = r.hypers[k]
+        @printf(io, "  Component %d: EC50≈%.0f Hill≈%.2f emax≈%.2f π=%.5f\n",
+                k, 2^h[1]-1, exp(h[3]), h[5], r.pi_estimates[k])
+    end
+    @printf(io, "  Offset prior: μ=%.3f σ=%.3f\n", r.offset_prior[1], r.offset_prior[2])
     @printf(io, "  Target anchor: EC50=%.0f, Hill=%.2f\n", 2^r.target_ec50-1, exp(r.target_hill))
 end
 
 # =============================================================================
-# Core helpers
+# Helpers
 # =============================================================================
 
-# nb_logpmf from negbin.jl, _sigmoid/_softplus from causal/likelihood.jl
-
-function _adam!(grad_fn, x::Vector{Float64}; n_steps::Int=100, lr::Float64=0.02)
-    n = length(x); m = zeros(n); v = zeros(n); g = zeros(n)
-    for t in 1:n_steps
-        grad_fn(g, x)
-        @inbounds for i in 1:n
-            m[i] = 0.9*m[i] + 0.1*g[i]; v[i] = 0.999*v[i] + 0.001*g[i]^2
-            x[i] -= lr * (m[i]/(1-0.9^t)) / (sqrt(v[i]/(1-0.999^t)) + 1e-8)
-        end
-    end
-end
-
 function _compute_sf(K)
-    # K is n_samples × n_genes. Returns n_samples size factors.
-    # DESeq2 median-of-ratios: per-gene geometric mean, then per-sample median ratio
     n_s, n_g = size(K)
     lc = log.(K .+ 1.0)
-    # Geometric mean per gene (across samples)
-    gm_per_gene = exp.(vec(sum(lc, dims=1) ./ n_s))  # n_genes
-    # Ratio: count / geomean for each (sample, gene)
-    r = (K .+ 1.0) ./ gm_per_gene'  # n_samples × n_genes
-    # Median ratio per sample (across genes)
-    s = vec(mapslices(row -> (sr = sort(row); sr[(length(sr)+1)÷2]), r, dims=2))  # n_samples
-    s ./= exp(sum(log, s) / n_s)  # normalize so geometric mean = 1
+    gm_per_gene = exp.(vec(sum(lc, dims=1) ./ n_s))
+    r = (K .+ 1.0) ./ gm_per_gene'
+    s = vec(mapslices(row -> (sr = sort(row); sr[(length(sr)+1)÷2]), r, dims=2))
+    s ./= exp(sum(log, s) / n_s)
     s
 end
 
@@ -83,52 +76,46 @@ end
 function fit(model::DoseResponseModel, counts::Matrix{<:Real}, design;
              gene_names::Union{Nothing, AbstractVector{<:AbstractString}}=nothing,
              dispersions::Union{Nothing, Vector{Float64}}=nothing,
-             n_em::Int=3, min_count::Float64=10.0,
-             σ_anchor::Float64=1.0, pi_prior::Float64=15.0)
+             n_em::Int=10, min_count::Float64=10.0,
+             σ_anchor::Float64=1.0, pi_prior::Float64=15.0,
+             max_components::Int=1, κ_σ::Float64=5.0)
 
     ng_total = size(counts, 2)
     K_all = Float64.(counts)
     dose_raw = _get_column(design, model.dose.column)
 
-    # --- Separate reference and active samples ---
+    # =========================================================================
+    # Phase 0: Preprocessing
+    # =========================================================================
+
     if !isnothing(model.reference)
-        # Find which column distinguishes constructs
-        # Look for a column where model.reference appears
         construct_col = nothing
         for (k, v) in (design isa NamedTuple ? pairs(design) : design)
-            if any(String(model.reference) .== string.(v))
-                construct_col = k; break
-            end
+            any(String(model.reference) .== string.(v)) && (construct_col = k; break)
         end
         isnothing(construct_col) && error("Reference $(model.reference) not found in design columns")
 
         col_vals = string.(_get_column(design, construct_col))
-        ref_str = String(model.reference)
-        ref_mask = col_vals .== ref_str
+        ref_mask = col_vals .== String(model.reference)
         act_mask = .!ref_mask
-
         K_act = K_all[act_mask, :]
         K_ref = K_all[ref_mask, :]
         doses_act = Float64.(dose_raw[act_mask])
         doses_ref = Float64.(dose_raw[ref_mask])
         log_doses = model.dose.transform.(doses_act)
-
         println("Active: $(sum(act_mask)) samples, Reference: $(sum(ref_mask)) samples")
     else
-        K_act = K_all
-        K_ref = nothing
+        K_act = K_all; K_ref = nothing
         doses_act = Float64.(dose_raw)
         log_doses = model.dose.transform.(doses_act)
         println("No reference construct. $(size(K_all, 1)) samples.")
     end
 
     ns = size(K_act, 1)
-
-    # --- Size factors ---
     sf_act = _compute_sf(K_act)
     sf_ref = !isnothing(K_ref) ? _compute_sf(K_ref) : nothing
 
-    # --- Reference means ---
+    # Reference means (dose-matched)
     log_ref = nothing
     if !isnothing(K_ref)
         unique_mois = sort(unique(doses_ref))
@@ -142,7 +129,7 @@ function fit(model::DoseResponseModel, counts::Matrix{<:Real}, design;
         end
     end
 
-    # --- Dispersions ---
+    # Dispersions
     if isnothing(dispersions)
         baseMeans = Float64[sum(K_act[i, j] / sf_act[i] for i in 1:ns) / ns for j in 1:ng_total]
         α = Float64[4.0 / max(baseMeans[j], 1) + 0.1 for j in 1:ng_total]
@@ -152,28 +139,32 @@ function fit(model::DoseResponseModel, counts::Matrix{<:Real}, design;
     end
     phis = 1.0 ./ α
 
-    # --- Filter ---
+    # Filter
     ctrl = doses_act .== minimum(doses_act)
     ctrl_mean = Float64[sum(K_act[i, j] for i in findall(ctrl)) / sum(ctrl) for j in 1:ng_total]
     gene_mask = ctrl_mean .>= min_count
-    if !isnothing(dispersions)
-        gene_mask .&= (dispersions .> 0)
-    end
+    !isnothing(dispersions) && (gene_mask .&= (dispersions .> 0))
     fi = findall(gene_mask); nf = length(fi)
     gnames = isnothing(gene_names) ? ["gene_$j" for j in 1:ng_total] : gene_names
     gnf = gnames[fi]
-
     println("Filtered: $nf / $ng_total genes")
 
-    cf = K_act[:, fi]'  # nf × ns (gene × sample)
+    cf = K_act[:, fi]'  # nf × ns
     lrf = !isnothing(log_ref) ? log_ref[fi, :] : nothing
-    phf = phis[fi]
+    phf = clamp.(phis[fi], 0.01, 1000.0)
+
+    # Precompute log_base (nf × ns)
+    log_base = zeros(nf, ns)
+    for j in 1:nf, i in 1:ns
+        log_base[j, i] = !isnothing(lrf) ? lrf[j, i] : log(max(baseMeans[fi[j]], 0.1))
+    end
 
     # =========================================================================
     # Target-anchored EC50/Hill from ratio crossing
     # =========================================================================
-    target_ec50 = _median(log_doses)  # default: middle of dose range
-    target_loghill = 0.0              # default: Hill = 1
+    target_ec50 = _median(log_doses)
+    target_loghill = 0.0
+    target_emax = -1.0  # default: moderate knockdown
 
     if !isempty(model.targets)
         mech_name, target_gene_sym = first(model.targets)
@@ -199,117 +190,205 @@ function fit(model::DoseResponseModel, counts::Matrix{<:Real}, design;
                     break
                 end
             end
+            # Emax from target gene's max fold-change
+            target_emax = log(max(minr / max(bsl, 0.01), 0.001))
             @printf("  Ratios: %s\n", join([@sprintf("%.2f", r) for r in ratios], ", "))
-            @printf("  EC50 = %.0f MOI (log2 = %.2f), Hill = 1.0\n", 2^target_ec50-1, target_ec50)
+            @printf("  EC50 = %.0f MOI (log2 = %.2f), Hill = 1.0, emax = %.2f\n",
+                    2^target_ec50-1, target_ec50, target_emax)
         else
-            println("Warning: target gene $target_gene not found, using median dose for EC50")
+            println("Warning: target gene $target_gene not found, using defaults")
         end
     end
 
     # =========================================================================
-    # Null LLs: offset + slope (Adam 100 steps)
+    # Phase 1: Null fit (MOM, closed-form)
     # =========================================================================
-    println("\nComputing null LLs...")
+    println("\nComputing null LLs (MOM)...")
+    offsets = zeros(nf)
     null_lls = zeros(nf)
-    Threads.@threads for j in 1:nf
-        x = [0.0, 0.0]
-        gf = (g, p) -> begin
-            g .= 0.0
-            for i in 1:ns
-                base = !isnothing(lrf) ? lrf[j, i] : log(max(baseMeans[fi[j]], 0.1))
-                mu = max(exp(base + p[1] + p[2]*log_doses[i]) * sf_act[i], 0.01)
-                r = phf[j] * (cf[j, i] - mu) / (phf[j] + mu)
-                g[1] -= r; g[2] -= r * log_doses[i]
-            end
-            g[1] += p[1]; g[2] += p[2] / 0.25  # slope ~ N(0, 0.5)
-        end
-        _adam!(gf, x; n_steps=100)
+    for j in 1:nf
+        gene_mean = sum(cf[j, i] / sf_act[i] for i in 1:ns) / ns
+        ref_mean = exp(sum(log_base[j, :]) / ns)
+        offsets[j] = log(max(gene_mean, 0.1) / max(ref_mean, 0.1))
         ll = 0.0
         for i in 1:ns
-            base = !isnothing(lrf) ? lrf[j, i] : log(max(baseMeans[fi[j]], 0.1))
-            mu = max(exp(base + x[1] + x[2]*log_doses[i]) * sf_act[i], 0.01)
-            ll += nb_logpmf(cf[j, i], mu, phf[j])
+            mu = max(exp(log_base[j, i] + offsets[j]) * sf_act[i], 0.01)
+            ll += _nb_logpmf_causal(cf[j, i], mu, phf[j])
         end
         null_lls[j] = ll
     end
 
-    # =========================================================================
-    # EM: sigmoid with target-anchored prior
-    # =========================================================================
-    hypers = Float64[target_ec50, 0.5, target_loghill, 0.3]
-    π_val = pi_prior / nf
-    params = zeros(nf, 4)  # offset, raw_emax, z_ec50, z_hill
-    sig_lls = zeros(nf)
-    pips = zeros(nf)
+    # Empirical offset prior
+    μ_off = _median(offsets)
+    σ_off = max(_mad(offsets) * 1.4826, 0.1)
+    @printf("  Offset prior: μ=%.3f σ=%.3f\n", μ_off, σ_off)
 
-    println("\nRunning EM ($n_em iterations, $nf genes)...")
-    @printf("  Prior: EC50≈%.0f  Hill≈%.2f  π=%.5f\n", 2^hypers[1]-1, exp(hypers[3]), π_val)
+    # =========================================================================
+    # Phase 2: Component seeding
+    # =========================================================================
+    sorted_ld = sort(unique(log_doses))
+    dose_range = sorted_ld[end] - sorted_ld[1]
+    σ_ec50_prior = dose_range / 4
+    σ_hill_prior = 0.5
+    σ_emax_prior = 1.5
+
+    K = 1  # start with one component
+    # hypers: [μ_ec50, σ_ec50, μ_hill, σ_hill, μ_emax, σ_emax]
+    comp_hypers = [Float64[target_ec50, σ_ec50_prior, target_loghill, σ_hill_prior,
+                           target_emax, σ_emax_prior]]
+    comp_pi = [pi_prior / nf]
+    # Per-component gene params: each nf × 3 [emax, log_ec50, log_hill]
+    comp_params = [zeros(nf, 3)]
+    comp_params[1][:, 1] .= 0.0             # init emax to 0 (no effect)
+    comp_params[1][:, 2] .= target_ec50     # init ec50 to target
+    comp_params[1][:, 3] .= target_loghill  # init hill to target
+
+    # Active masks (all active for now — TODO: use model.mechanisms)
+    active_masks = [trues(ns)]
+
+    # =========================================================================
+    # Phase 3: EM
+    # =========================================================================
+    n_threads = max(Threads.nthreads(:default) + 1, nthreads() + 1)
+    n_params = 1 + 3*K
+    sig_ws = [LBFGSWorkspace(n_params) for _ in 1:n_threads]
+
+    pips = zeros(nf, K)
+    sig_lls = zeros(nf)
+    bic_penalty = 1.5 * log(ns)  # 3 params per component
+
+    println("\nRunning EM ($n_em iterations, K=$K, $nf genes)...")
 
     for em in 1:n_em
-        h = hypers
-        # E-step: fit each gene
+        # Build hypers matrix for likelihood (K × 6)
+        hypers_mat = vcat([h' for h in comp_hypers]...)
+
+        # E-step: L-BFGS per gene
         Threads.@threads for j in 1:nf
-            x = params[j, :]
-            gf = (g, p) -> begin
-                off, re, ze, zh = p
-                le = -_softplus(re); lec = h[1]+h[2]*ze; hi = exp(h[3]+h[4]*zh); sr = _sigmoid(re)
-                g .= 0.0
-                for i in 1:ns
-                    base = !isnothing(lrf) ? lrf[j, i] : log(max(baseMeans[fi[j]], 0.1))
-                    fr = _sigmoid(hi*(log_doses[i]-lec))
-                    mu = max(exp(base + off + fr*le) * sf_act[i], 0.01)
-                    r = phf[j]*(cf[j,i]-mu)/(phf[j]+mu); df = fr*(1-fr)
-                    g[1] -= r; g[2] -= r*fr*(-sr)
-                    g[3] -= r*le*df*(-hi)*h[2]; g[4] -= r*le*df*(log_doses[i]-lec)*hi*h[4]
+            ws = sig_ws[threadid()]
+            # Pack params: [offset, emax_1, lec50_1, lhill_1, ...]
+            x = zeros(n_params)
+            x[1] = offsets[j]
+            for k in 1:K
+                idx = 1 + (k-1)*3
+                x[idx+1] = comp_params[k][j, 1]  # emax
+                x[idx+2] = comp_params[k][j, 2]  # log_ec50
+                x[idx+3] = comp_params[k][j, 3]  # log_hill
+            end
+
+            fg! = (g, p) -> gene_neglogpost_direct_fg!(
+                g, p, view(cf, j, :), view(log_base, j, :),
+                log_doses, sf_act, phf[j], hypers_mat, active_masks, μ_off, σ_off)
+
+            lbfgs!(fg!, x, ws; maxiter=50)
+
+            # NaN guard
+            if any(!isfinite, x)
+                x[1] = μ_off
+                for k in 1:K
+                    idx = 1 + (k-1)*3
+                    x[idx+1] = comp_hypers[k][5]  # μ_emax
+                    x[idx+2] = comp_hypers[k][1]  # μ_ec50
+                    x[idx+3] = comp_hypers[k][3]  # μ_hill
                 end
-                g[1] += off; g[2] += (le+1)/2.25*(-sr); g[3] += ze; g[4] += zh
             end
-            _adam!(gf, x; n_steps=200)
-            params[j, :] .= x
 
-            # Data LL
-            off, re, ze, zh = x
-            le = -_softplus(re); lec = h[1]+h[2]*ze; hi = exp(h[3]+h[4]*zh)
-            ll = 0.0
-            for i in 1:ns
-                base = !isnothing(lrf) ? lrf[j, i] : log(max(baseMeans[fi[j]], 0.1))
-                fr = _sigmoid(hi*(log_doses[i]-lec))
-                mu = max(exp(base + off + fr*le) * sf_act[i], 0.01)
-                ll += nb_logpmf(cf[j, i], mu, phf[j])
+            # Clamp
+            for k in 1:K
+                idx = 1 + (k-1)*3
+                x[idx+2] = clamp(x[idx+2], comp_hypers[k][1] - 5.0, comp_hypers[k][1] + 5.0)
+                x[idx+3] = clamp(x[idx+3], -5.0, 5.0)
             end
-            sig_lls[j] = ll
+
+            # Unpack
+            offsets[j] = x[1]
+            for k in 1:K
+                idx = 1 + (k-1)*3
+                comp_params[k][j, 1] = x[idx+1]
+                comp_params[k][j, 2] = x[idx+2]
+                comp_params[k][j, 3] = x[idx+3]
+            end
+
+            # Data LL (full model, no prior)
+            ll_full = sigmoid_data_loglik_direct(
+                x, view(cf, j, :), view(log_base, j, :),
+                log_doses, sf_act, phf[j], active_masks)
+            sig_lls[j] = isfinite(ll_full) ? ll_full : null_lls[j]
+
+            # Per-component PIPs via Δll (drop component k)
+            for k in 1:K
+                ll_without = sigmoid_data_loglik_direct(
+                    x, view(cf, j, :), view(log_base, j, :),
+                    log_doses, sf_act, phf[j], active_masks; skip_k=k)
+                Δll_k = ll_full - ll_without
+                log_odds = log(max(comp_pi[k], 1e-10) / max(1 - comp_pi[k], 1e-10)) +
+                           Δll_k - bic_penalty
+                pips[j, k] = _sigmoid(log_odds)
+            end
         end
 
-        # PIPs
-        for j in 1:nf
-            lw_n = log(1-π_val) + null_lls[j]
-            lw_s = log(π_val) + sig_lls[j]
-            mx = max(lw_n, lw_s)
-            pips[j] = exp(lw_s - mx) / (exp(lw_n - mx) + exp(lw_s - mx))
+        # M-step
+        for k in 1:K
+            n_eff_k = sum(view(pips, :, k))
+            w_k = view(pips, :, k) ./ max(n_eff_k, 1e-10)
+
+            # Fix π at prior (don't update — defer to multi-component for background)
+            comp_pi[k] = pi_prior / nf
+
+            # Emax hypers (purely data-driven)
+            emax_vals = comp_params[k][:, 1]
+            data_μx = sum(w_k .* emax_vals)
+            data_σx² = sum(w_k .* (emax_vals .- data_μx).^2)
+            new_μx = data_μx
+            new_σx = clamp(sqrt((n_eff_k * data_σx² + κ_σ * σ_emax_prior^2) / (n_eff_k + κ_σ)), 0.3, 3.0)
+
+            # EC50 hypers (target anchor for k=1 if target exists)
+            ec50_vals = comp_params[k][:, 2]
+            data_μe = sum(w_k .* ec50_vals)
+            if k == 1 && !isempty(model.targets)
+                prior_prec = 1.0 / σ_anchor^2
+                new_μe = (n_eff_k * data_μe + prior_prec * target_ec50) / (n_eff_k + prior_prec)
+            else
+                new_μe = data_μe
+            end
+            data_σe² = sum(w_k .* (ec50_vals .- new_μe).^2)
+            new_σe = clamp(sqrt((n_eff_k * data_σe² + κ_σ * σ_ec50_prior^2) / (n_eff_k + κ_σ)), 0.2, 2.0)
+
+            # Hill hypers (target anchor for k=1)
+            hill_vals = comp_params[k][:, 3]
+            data_μh = sum(w_k .* hill_vals)
+            if k == 1 && !isempty(model.targets)
+                prior_prec = 1.0 / σ_anchor^2
+                new_μh = (n_eff_k * data_μh + prior_prec * target_loghill) / (n_eff_k + prior_prec)
+            else
+                new_μh = data_μh
+            end
+            data_σh² = sum(w_k .* (hill_vals .- new_μh).^2)
+            new_σh = clamp(sqrt((n_eff_k * data_σh² + κ_σ * σ_hill_prior^2) / (n_eff_k + κ_σ)), 0.1, 1.5)
+
+            comp_hypers[k] = [new_μe, new_σe, new_μh, new_σh, new_μx, new_σx]
         end
 
-        # M-step with target anchor
-        w = pips ./ max(sum(pips), 1e-10)
-        n_eff = sum(pips)
-        lec = hypers[1] .+ hypers[2] .* params[:, 3]
-        lhi = hypers[3] .+ hypers[4] .* params[:, 4]
-
-        prior_prec = 1.0 / σ_anchor^2
-        data_mu_ec50 = sum(w .* lec)
-        data_mu_hill = sum(w .* lhi)
-        nme = (n_eff * data_mu_ec50 + prior_prec * target_ec50) / (n_eff + prior_prec)
-        nmh = (n_eff * data_mu_hill + prior_prec * target_loghill) / (n_eff + prior_prec)
-        nse = clamp(sqrt(sum(w .* (lec .- nme).^2)), 0.2, 1.5)
-        nsh = clamp(sqrt(sum(w .* (lhi .- nmh).^2)), 0.1, 1.0)
-
-        params[:, 3] .= (lec .- nme) ./ nse
-        params[:, 4] .= (lhi .- nmh) ./ nsh
-        hypers = [nme, nse, nmh, nsh]
-
-        @printf("  EM %d: EC50≈%.0f Hill≈%.2f PIP>0.5=%d (n_eff=%.1f)\n",
-                em, 2^hypers[1]-1, exp(hypers[3]), sum(pips .> 0.5), n_eff)
+        # Diagnostic
+        Δlls = sig_lls .- null_lls
+        top5 = sortperm(Δlls, rev=true)[1:min(5, nf)]
+        top_gaps = join([@sprintf("%s=%.1f", gnf[i], Δlls[i]) for i in top5], ", ")
+        h = comp_hypers[1]
+        n_eff_1 = sum(view(pips, :, 1))
+        @printf("  EM %d: π=%.5f EC50≈%.0f Hill≈%.2f emax≈%.2f σe=%.2f PIP>0.5=%d (n_eff=%.1f) top: %s\n",
+                em, comp_pi[1], 2^h[1]-1, exp(h[3]), h[5], h[2], count(>(0.5), view(pips, :, 1)), n_eff_1, top_gaps)
     end
 
-    FitResult(pips, params, hypers, π_val, α[fi], sf_act, baseMeans[fi],
-              gene_mask, gnf, null_lls, sig_lls, target_ec50, target_loghill)
+    # =========================================================================
+    # Phase 4: BIC
+    # =========================================================================
+    total_ll = sum(sig_lls)
+    n_hyper_params = K * 6 + 2
+    bic = -2 * total_ll + n_hyper_params * log(nf)
+
+    FitResult(pips, offsets, comp_params, comp_hypers,
+              (μ_off, σ_off), comp_pi, K,
+              phf, sf_act, baseMeans[fi],
+              gene_mask, gnf, null_lls, sig_lls,
+              target_ec50, target_loghill, bic)
 end

@@ -54,3 +54,9 @@ function _rowmeans(X::AbstractMatrix{<:Real})
     m = size(X, 2)
     Float64[sum(view(X, i, :)) / m for i in 1:size(X, 1)]
 end
+
+"""Median absolute deviation (MAD)."""
+function _mad(x::AbstractVector{<:Real})
+    med = _median(x)
+    _median(abs.(x .- med))
+end

@@ -231,3 +231,152 @@ function sigmoid_data_loglik(params::Vector{Float64}, counts::Vector{Float64},
     end
     return ll
 end
+
+# =============================================================================
+# Direct parameterization (no z-scores, no softplus)
+#
+# Parameter layout: [offset, emax_1, log_ec50_1, log_hill_1, ..., emax_K, ...]
+# hypers_all: K × 6 matrix [μ_ec50, σ_ec50, μ_hill, σ_hill, μ_emax, σ_emax]
+# =============================================================================
+
+"""
+    gene_neglogpost_direct_fg!(G, params, counts, log_base, log_doses, sf, phi,
+                                hypers_all, active_masks, μ_off, σ_off)
+
+Negative log-posterior with analytical gradient for direct parameterization.
+Returns objective value. If `G !== nothing`, fills gradient in-place.
+
+params layout: [offset, emax_1, log_ec50_1, log_hill_1, ..., emax_K, log_ec50_K, log_hill_K]
+"""
+function gene_neglogpost_direct_fg!(G, params::Vector{Float64},
+                                     counts::AbstractVector{Float64},
+                                     log_base::AbstractVector{Float64},
+                                     log_doses::Vector{Float64},
+                                     sf::Vector{Float64},
+                                     phi::Float64,
+                                     hypers_all::Matrix{Float64},
+                                     active_masks::Vector{BitVector},
+                                     μ_off::Float64, σ_off::Float64)
+    ns = length(counts)
+    K = length(active_masks)
+    offset = params[1]
+
+    ll = 0.0
+    if G !== nothing; G .= 0.0; end
+
+    @inbounds for i in 1:ns
+        log_mu = log_base[i] + offset
+
+        for k in 1:K
+            active_masks[k][i] || continue
+            idx = 1 + (k-1)*3
+            emax   = params[idx + 1]
+            lec50  = params[idx + 2]
+            lhill  = params[idx + 3]
+
+            hill = exp(clamp(lhill, -5.0, 5.0))
+            frac = _sigmoid(hill * (log_doses[i] - lec50))
+            log_mu += emax * frac
+        end
+
+        log_mu = clamp(log_mu, -20.0, 20.0)
+        mu = max(exp(log_mu) * sf[i], 0.01)
+        ll += _nb_logpmf_causal(counts[i], mu, phi)
+
+        if G !== nothing
+            r = phi * (counts[i] - mu) / (phi + mu)
+            G[1] -= r  # offset
+
+            for k in 1:K
+                active_masks[k][i] || continue
+                idx = 1 + (k-1)*3
+                emax   = params[idx + 1]
+                lec50  = params[idx + 2]
+                lhill  = params[idx + 3]
+
+                hill  = exp(clamp(lhill, -5.0, 5.0))
+                frac  = _sigmoid(hill * (log_doses[i] - lec50))
+                dfrac = frac * (1.0 - frac)
+
+                G[idx + 1] -= r * frac                                     # d/d(emax)
+                G[idx + 2] -= r * emax * dfrac * (-hill)                   # d/d(log_ec50)
+                G[idx + 3] -= r * emax * dfrac * (log_doses[i] - lec50) * hill  # d/d(log_hill)
+            end
+        end
+    end
+
+    # Prior: offset ~ N(μ_off, σ_off²)
+    inv_σoff2 = 1.0 / σ_off^2
+    prior = -0.5 * (offset - μ_off)^2 * inv_σoff2
+    if G !== nothing
+        G[1] += (offset - μ_off) * inv_σoff2
+    end
+
+    # Prior: per-component hierarchical params
+    for k in 1:K
+        idx = 1 + (k-1)*3
+        emax  = params[idx + 1]
+        lec50 = params[idx + 2]
+        lhill = params[idx + 3]
+
+        μe, σe, μh, σh, μx, σx = hypers_all[k, 1], hypers_all[k, 2],
+                                   hypers_all[k, 3], hypers_all[k, 4],
+                                   hypers_all[k, 5], hypers_all[k, 6]
+
+        prior += -0.5 * ((lec50 - μe) / σe)^2
+        prior += -0.5 * ((lhill - μh) / σh)^2
+        prior += -0.5 * ((emax  - μx) / σx)^2
+
+        if G !== nothing
+            G[idx + 1] += (emax  - μx) / σx^2
+            G[idx + 2] += (lec50 - μe) / σe^2
+            G[idx + 3] += (lhill - μh) / σh^2
+        end
+    end
+
+    obj = -(ll + prior)
+    return isfinite(obj) ? obj : 1e10
+end
+
+"""
+    sigmoid_data_loglik_direct(params, counts, log_base, log_doses, sf, phi,
+                                active_masks; skip_k=0)
+
+Data log-likelihood (no prior) at current params. Direct parameterization.
+If `skip_k > 0`, sets component k's emax to 0 (for per-component PIP computation).
+"""
+function sigmoid_data_loglik_direct(params::Vector{Float64},
+                                    counts::AbstractVector{Float64},
+                                    log_base::AbstractVector{Float64},
+                                    log_doses::Vector{Float64},
+                                    sf::Vector{Float64},
+                                    phi::Float64,
+                                    active_masks::Vector{BitVector};
+                                    skip_k::Int=0)
+    ns = length(counts)
+    K = length(active_masks)
+    offset = params[1]
+    ll = 0.0
+
+    @inbounds for i in 1:ns
+        log_mu = log_base[i] + offset
+
+        for k in 1:K
+            active_masks[k][i] || continue
+            k == skip_k && continue
+            idx = 1 + (k-1)*3
+            emax  = params[idx + 1]
+            lec50 = params[idx + 2]
+            lhill = params[idx + 3]
+
+            hill = exp(clamp(lhill, -5.0, 5.0))
+            frac = _sigmoid(hill * (log_doses[i] - lec50))
+            log_mu += emax * frac
+        end
+
+        log_mu = clamp(log_mu, -20.0, 20.0)
+        mu = max(exp(log_mu) * sf[i], 0.01)
+        ll += _nb_logpmf_causal(counts[i], mu, phi)
+    end
+    return ll
+end
