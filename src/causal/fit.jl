@@ -1,52 +1,54 @@
 # =============================================================================
-# fit(model, counts, design) — multi-component spike-and-slab
+# fit(model, counts, design) — 3-class Laplace marginal likelihood
 #
-# 1. Preprocessing: separate ref/active, sf, dispersions, filter
-# 2. Target anchor: EC50/Hill from target gene ratio crossing
-# 3. Null fit: MOM offset (closed-form), compute null LLs
-# 4. EM: L-BFGS E-step, BIC-penalized PIPs, hierarchical M-step
-# 5. BIC-driven K selection
+# Class 0 (null):     offset + slope * log_dose
+# Class 1 (CHARM):    sigmoid, target-anchored, hierarchical EC50/Hill
+# Class 2 (artifact): sigmoid, free EC50/Hill
+#
+# Per-gene class assignment via marginal likelihood (Laplace approx)
+# + prior π weights → 3-way softmax → PIPs
 # =============================================================================
 
 using Base.Threads: @threads, nthreads, threadid
+using Optim
+using ADTypes: AutoForwardDiff
+using ForwardDiff
+using LinearAlgebra: det, I
 
 # =============================================================================
 # Result
 # =============================================================================
 
 struct FitResult
-    pips::Matrix{Float64}                  # n_genes × K
-    gene_offsets::Vector{Float64}          # n_genes (shared across components)
-    gene_params::Vector{Matrix{Float64}}   # K-vector; each nf × 3 [emax, log_ec50, log_hill]
-    hypers::Vector{Vector{Float64}}        # K-vector; each [μ_ec50, σ_ec50, μ_hill, σ_hill, μ_emax, σ_emax]
-    offset_prior::Tuple{Float64,Float64}   # (μ_offset, σ_offset) from MOM
-    pi_estimates::Vector{Float64}          # K-vector
-    n_components::Int
-    dispersions::Vector{Float64}           # phi (not α)
-    size_factors_active::Vector{Float64}
-    base_means::Vector{Float64}
+    pips::Matrix{Float64}                  # n_genes × 2 (CHARM, artifact)
+    gene_params_charm::Matrix{Float64}     # n_genes × 4 [offset, raw_emax, z_ec50, z_hill]
+    gene_params_artifact::Matrix{Float64}
+    hypers_charm::Vector{Float64}          # [μ_ec50, σ_ec50, μ_hill, σ_hill]
+    hypers_artifact::Vector{Float64}
+    pi_charm::Float64
+    pi_artifact::Float64
+    dispersions::Vector{Float64}
+    size_factors::Vector{Float64}
     gene_mask::BitVector
     gene_names::Vector{String}
     null_lls::Vector{Float64}
-    sig_lls::Vector{Float64}               # full-model data LL per gene
-    target_ec50::Float64                   # log2 scale
-    target_hill::Float64                   # log scale
-    bic::Float64
+    charm_lls::Vector{Float64}             # marginal log-likelihoods (Laplace)
+    artifact_lls::Vector{Float64}
+    target_ec50::Float64
+    target_hill::Float64
 end
 
 function Base.show(io::IO, r::FitResult)
-    n_pass = sum(r.gene_mask)
-    total_pip = vec(1.0 .- prod(1.0 .- r.pips, dims=2))
-    n_sig = count(>(0.5), total_pip)
-    @printf(io, "FitResult (%d genes, %d components, %d with PIP>0.5, BIC=%.1f)\n",
-            n_pass, r.n_components, n_sig, r.bic)
-    for k in 1:r.n_components
-        h = r.hypers[k]
-        @printf(io, "  Component %d: EC50≈%.0f Hill≈%.2f σ_ec50=%.2f π=%.5f\n",
-                k, 2^h[1]-1, exp(h[3]), h[2], r.pi_estimates[k])
-    end
-    @printf(io, "  Offset prior: μ=%.3f σ=%.3f\n", r.offset_prior[1], r.offset_prior[2])
-    @printf(io, "  Target anchor: EC50=%.0f, Hill=%.2f\n", 2^r.target_ec50-1, exp(r.target_hill))
+    nf = length(r.null_lls)
+    n_charm = count(>(0.5), r.pips[:, 1])
+    n_art = count(>(0.5), r.pips[:, 2])
+    hc = r.hypers_charm; ha = r.hypers_artifact
+    @printf(io, "FitResult (%d genes)\n", nf)
+    @printf(io, "  CHARM:    EC50≈%.0f Hill≈%.2f π=%.5f (%d PIP>0.5)\n",
+            2^hc[1]-1, exp(hc[3]), r.pi_charm, n_charm)
+    @printf(io, "  Artifact: EC50≈%.0f Hill≈%.2f π=%.5f (%d PIP>0.5)\n",
+            2^ha[1]-1, exp(ha[3]), r.pi_artifact, n_art)
+    @printf(io, "  Anchor:   EC50=%.0f, Hill=%.2f\n", 2^r.target_ec50-1, exp(r.target_hill))
 end
 
 # =============================================================================
@@ -70,57 +72,112 @@ function _get_column(data, name::Symbol)
 end
 
 # =============================================================================
+# Per-gene negative log-posterior (ForwardDiff-compatible)
+# =============================================================================
+
+function _sigmoid_neglogpost(params, counts, log_ref, log_doses, sf, phi, hypers)
+    offset, raw_emax, z_ec50, z_hill = params
+    μe, σe, μh, σh = hypers
+
+    log_emax = -log(one(offset) + exp(-raw_emax))  # -softplus → always ≤ 0
+    logec50 = μe + σe * z_ec50
+    hill = exp(μh + σh * z_hill)
+
+    ll = zero(offset)
+    for i in eachindex(counts)
+        frac = one(offset) / (one(offset) + exp(-hill * (log_doses[i] - logec50)))
+        log_mu = log_ref[i] + offset + frac * log_emax
+        mu = max(exp(log_mu) * sf[i], 1e-10)
+        r = phi
+        p = r / (r + mu)
+        ll += _loggamma(counts[i] + r) - _loggamma(counts[i] + one(counts[i])) -
+              _loggamma(r) + r * log(p) + counts[i] * log1p(-p)
+    end
+
+    lp = -0.5 * offset^2 - 0.5 * ((log_emax + 1) / 1.5)^2 -
+         0.5 * z_ec50^2 - 0.5 * z_hill^2
+
+    return -(ll + lp)
+end
+
+"""
+Laplace approximation of log marginal likelihood.
+Returns (log_marginal, θ_map).
+"""
+function _laplace_marginal(counts, log_ref, log_doses, sf, phi, hypers, init)
+    f = p -> _sigmoid_neglogpost(p, counts, log_ref, log_doses, sf, phi, hypers)
+
+    res = optimize(f, init, LBFGS(),
+                   Optim.Options(iterations=100, g_tol=1e-4);
+                   autodiff=AutoForwardDiff())
+
+    θ_map = Optim.minimizer(res)
+    neglogpost_map = Optim.minimum(res)
+
+    # Hessian at MAP
+    H = ForwardDiff.hessian(f, θ_map)
+
+    d = length(θ_map)
+    H_reg = H + 1e-6 * I
+    det_H = det(H_reg)
+
+    if det_H <= 0 || !isfinite(det_H)
+        return -neglogpost_map, θ_map
+    end
+
+    log_marginal = -neglogpost_map + 0.5 * d * log(2π) - 0.5 * log(det_H)
+    return log_marginal, θ_map
+end
+
+# =============================================================================
 # fit()
 # =============================================================================
 
 function fit(model::DoseResponseModel, counts::Matrix{<:Real}, design;
              gene_names::Union{Nothing, AbstractVector{<:AbstractString}}=nothing,
              dispersions::Union{Nothing, Vector{Float64}}=nothing,
-             n_em::Int=10, min_count::Float64=10.0,
-             σ_anchor::Float64=1.0, pi_prior::Float64=15.0,
-             κ_σ::Float64=5.0)
+             n_em::Int=3, min_count::Float64=10.0,
+             pi_charm::Float64=15.0, pi_artifact::Float64=50.0)
 
     ng_total = size(counts, 2)
     K_all = Float64.(counts)
     dose_raw = _get_column(design, model.dose.column)
 
     # =========================================================================
-    # Phase 0: Preprocessing — use ALL samples, build construct masks
+    # Preprocessing
     # =========================================================================
-    ns = size(K_all, 1)
-    doses_all = Float64.(dose_raw)
-    log_doses = model.dose.transform.(doses_all)
-    sf = _compute_sf(K_all)
+    isnothing(model.reference) && error("Requires a reference construct")
 
-    # Find construct column and build masks
     construct_col = nothing
-    charm_mask = trues(ns)  # CHARM: active construct only
-    if !isnothing(model.reference)
-        for (k, v) in (design isa NamedTuple ? pairs(design) : design)
-            any(String(model.reference) .== string.(v)) && (construct_col = k; break)
-        end
-        isnothing(construct_col) && error("Reference $(model.reference) not found in design columns")
-        col_vals = string.(_get_column(design, construct_col))
-        ref_str = String(model.reference)
-        charm_mask = col_vals .!= ref_str  # CHARM active only in non-reference
-        println("Samples: $(ns) total, $(sum(charm_mask)) active (CHARM), $(sum(.!charm_mask)) reference")
-    else
-        println("No reference construct. $ns samples.")
+    for (k, v) in (design isa NamedTuple ? pairs(design) : design)
+        any(String(model.reference) .== string.(v)) && (construct_col = k; break)
     end
+    isnothing(construct_col) && error("Reference $(model.reference) not found")
+
+    col_vals = string.(_get_column(design, construct_col))
+    ref_str = String(model.reference)
+    ref_idx = findall(col_vals .== ref_str)
+    act_idx = findall(col_vals .!= ref_str)
+
+    K_ref = K_all[ref_idx, :]; K_act = K_all[act_idx, :]
+    doses_act = Float64.(dose_raw[act_idx])
+    doses_ref = Float64.(dose_raw[ref_idx])
+    ld_act = model.dose.transform.(doses_act)
+    ns_act = length(act_idx); ns_ref = length(ref_idx)
+
+    sf_act = _compute_sf(K_act); sf_ref = _compute_sf(K_ref)
+    println("Active: $ns_act samples, Reference ($ref_str): $ns_ref samples")
 
     # Dispersions
-    if isnothing(dispersions)
-        baseMeans = Float64[sum(K_all[i, j] / sf[i] for i in 1:ns) / ns for j in 1:ng_total]
-        α = Float64[4.0 / max(baseMeans[j], 1) + 0.1 for j in 1:ng_total]
-    else
-        α = dispersions
-        baseMeans = Float64[sum(K_all[i, j] / sf[i] for i in 1:ns) / ns for j in 1:ng_total]
-    end
+    sf_all = _compute_sf(K_all); ns_all = size(K_all, 1)
+    baseMeans = Float64[sum(K_all[i, j] / sf_all[i] for i in 1:ns_all) / ns_all for j in 1:ng_total]
+    α = isnothing(dispersions) ?
+        Float64[4.0 / max(baseMeans[j], 1) + 0.1 for j in 1:ng_total] : dispersions
     phis = 1.0 ./ α
 
-    # Filter on control-dose counts (all constructs at lowest dose)
-    ctrl = doses_all .== minimum(doses_all)
-    ctrl_mean = Float64[sum(K_all[i, j] for i in findall(ctrl)) / sum(ctrl) for j in 1:ng_total]
+    # Filter
+    ctrl = doses_act .== minimum(doses_act)
+    ctrl_mean = Float64[sum(K_act[i, j] for i in findall(ctrl)) / sum(ctrl) for j in 1:ng_total]
     gene_mask = ctrl_mean .>= min_count
     !isnothing(dispersions) && (gene_mask .&= (dispersions .> 0))
     fi = findall(gene_mask); nf = length(fi)
@@ -128,234 +185,146 @@ function fit(model::DoseResponseModel, counts::Matrix{<:Real}, design;
     gnf = gnames[fi]
     println("Filtered: $nf / $ng_total genes")
 
-    cf = K_all[:, fi]'  # nf × ns (all samples)
+    cf_act = K_act[:, fi]'; cf_ref = K_ref[:, fi]'
     phf = clamp.(phis[fi], 0.01, 1000.0)
 
-    # log_base: log(baseMean) for each gene (constant across samples)
-    log_base = zeros(nf, ns)
-    for j in 1:nf, i in 1:ns
-        log_base[j, i] = log(max(baseMeans[fi[j]], 0.1))
-    end
-
-    # =========================================================================
-    # Target-anchored EC50/Hill from ratio crossing (active construct only)
-    # =========================================================================
-    target_ec50 = _median(log_doses)
-    target_loghill = 0.0
-
-    if !isempty(model.targets)
-        mech_name, target_gene_sym = first(model.targets)
-        target_gene = String(target_gene_sym)
-        tidx = findfirst(==(target_gene), gnf)
-        if !isnothing(tidx)
-            println("\n--- Target gene: $target_gene (anchors $mech_name) ---")
-            # Compute ratios using active-construct samples vs reference-construct samples
-            unique_d = sort(unique(doses_all))
-            ratios = Float64[]; ld_u = Float64[]
-            for moi in unique_d
-                act_at_d = findall(i -> doses_all[i] == moi && charm_mask[i], 1:ns)
-                ref_at_d = findall(i -> doses_all[i] == moi && !charm_mask[i], 1:ns)
-                isempty(act_at_d) && continue
-                mean_a = sum(cf[tidx, act_at_d] ./ sf[act_at_d]) / length(act_at_d)
-                mean_r = isempty(ref_at_d) ? mean_a :
-                         sum(cf[tidx, ref_at_d] ./ sf[ref_at_d]) / length(ref_at_d)
-                push!(ratios, mean_a / max(mean_r, 0.1))
-                push!(ld_u, model.dose.transform(moi))
-            end
-            bsl = ratios[1]; minr = minimum(ratios)
-            half = bsl - 0.5 * (bsl - minr)
-            for i in 1:length(ratios)-1
-                if ratios[i] >= half && ratios[i+1] <= half
-                    frac = (half - ratios[i]) / (ratios[i+1] - ratios[i])
-                    target_ec50 = ld_u[i] + frac * (ld_u[i+1] - ld_u[i])
-                    break
-                end
-            end
-            @printf("  Ratios: %s\n", join([@sprintf("%.2f", r) for r in ratios], ", "))
-            @printf("  EC50 = %.0f MOI (log2 = %.2f), Hill = 1.0\n", 2^target_ec50-1, target_ec50)
-        else
-            println("Warning: target gene $target_gene not found, using defaults")
+    # Dose-matched reference means
+    unique_mois = sort(unique(doses_ref))
+    log_ref_means = zeros(nf, ns_act)
+    for j in 1:nf
+        dose_means = Dict{Float64, Float64}()
+        for moi in unique_mois
+            mk = doses_ref .== moi
+            dose_means[moi] = max(sum(cf_ref[j, mk] ./ sf_ref[mk]) / sum(mk), 0.1)
+        end
+        for i in 1:ns_act
+            log_ref_means[j, i] = log(dose_means[doses_act[i]])
         end
     end
 
     # =========================================================================
-    # Phase 1: Null fit (MOM, closed-form)
+    # Fit target gene to get CHARM hypers
     # =========================================================================
-    println("\nComputing null LLs (MOM)...")
-    offsets = zeros(nf)
+    target_ec50 = _median(ld_act)
+    target_loghill = 0.0
+    target_σe = 1.0
+    target_σh = 0.5
+
+    if !isempty(model.targets)
+        target_gene = String(first(model.targets)[2])
+        tidx = findfirst(==(target_gene), gnf)
+        if !isnothing(tidx)
+            println("\n--- Fitting target gene: $target_gene ---")
+            counts_t = collect(Float64, cf_act[tidx, :])
+            log_ref_t = collect(Float64, log_ref_means[tidx, :])
+
+            # Fit with wide uninformative prior to find MAP
+            wide_hypers = Float64[_median(ld_act), 5.0, 0.0, 2.0]
+            f_t = p -> _sigmoid_neglogpost(p, counts_t, log_ref_t, ld_act, sf_act,
+                                            phf[tidx], wide_hypers)
+            res_t = optimize(f_t, zeros(4), LBFGS(),
+                            Optim.Options(iterations=200, g_tol=1e-6);
+                            autodiff=AutoForwardDiff())
+            θ_t = Optim.minimizer(res_t)
+
+            # Extract fitted params as CHARM hypers
+            log_emax_t = -log(1 + exp(-θ_t[2]))
+            target_ec50 = wide_hypers[1] + wide_hypers[2] * θ_t[3]
+            target_loghill = wide_hypers[3] + wide_hypers[4] * θ_t[4]
+
+            @printf("  Fitted: EC50≈%.0f (log2=%.2f) Hill≈%.2f emax=%.2f\n",
+                    2^target_ec50-1, target_ec50, exp(target_loghill), log_emax_t)
+
+            # σ from target gene = uncertainty; use moderate defaults
+            target_σe = 1.0   # allow ±1 log2 unit around target EC50
+            target_σh = 0.5   # allow Hill variation
+        end
+    end
+
+    # =========================================================================
+    # Null LLs: offset + slope (Adam)
+    # =========================================================================
+    println("\nComputing null LLs (offset + slope)...")
     null_lls = zeros(nf)
     for j in 1:nf
-        gene_mean = sum(cf[j, i] / sf[i] for i in 1:ns) / ns
-        ref_mean = exp(sum(log_base[j, :]) / ns)
-        offsets[j] = log(max(gene_mean, 0.1) / max(ref_mean, 0.1))
+        x = [0.0, 0.0]
+        m = zeros(2); v = zeros(2); g = zeros(2)
+        for t in 1:100
+            g .= 0.0
+            for i in 1:ns_act
+                mu = max(exp(log_ref_means[j, i] + x[1] + x[2] * ld_act[i]) * sf_act[i], 0.01)
+                r = phf[j] * (cf_act[j, i] - mu) / (phf[j] + mu)
+                g[1] -= r; g[2] -= r * ld_act[i]
+            end
+            g[1] += x[1]; g[2] += x[2] / 0.25
+            m .= 0.9 .* m .+ 0.1 .* g
+            v .= 0.999 .* v .+ 0.001 .* g.^2
+            mh = m ./ (1 - 0.9^t); vh = v ./ (1 - 0.999^t)
+            x .-= 0.02 .* mh ./ (sqrt.(vh) .+ 1e-8)
+        end
         ll = 0.0
-        for i in 1:ns
-            mu = max(exp(log_base[j, i] + offsets[j]) * sf[i], 0.01)
-            ll += _nb_logpmf_causal(cf[j, i], mu, phf[j])
+        for i in 1:ns_act
+            mu = max(exp(log_ref_means[j, i] + x[1] + x[2] * ld_act[i]) * sf_act[i], 0.01)
+            ll += _nb_logpmf_causal(cf_act[j, i], mu, phf[j])
         end
         null_lls[j] = ll
     end
 
-    μ_off = _median(offsets)
-    σ_off = max(_mad(offsets) * 1.4826, 0.1)
-    @printf("  Offset prior: μ=%.3f σ=%.3f\n", μ_off, σ_off)
-
     # =========================================================================
-    # Phase 2: Two-component model — CHARM (sparse) + AAV (dense)
+    # Laplace marginal likelihoods — one pass, no EM
     # =========================================================================
-    sorted_ld = sort(unique(log_doses))
-    dose_range = sorted_ld[end] - sorted_ld[1]
-    σ_ec50_prior = dose_range / 4
-    σ_hill_prior = 0.5
-    σ_emax_prior = 1.5
-    bic_penalty = 1.5 * log(ns)
+    # CHARM: hypers from target gene fit
+    hypers_charm = Float64[target_ec50, target_σe, target_loghill, target_σh]
+    # Artifact: high EC50, steep Hill, wide σ
+    hypers_artifact = Float64[log2(50001), 2.0, 0.7, 1.0]
 
-    K = 2
-    # Component 1: CHARM — active only in non-reference construct, sparse π, target-anchored
-    # Component 2: AAV — active in ALL samples, updatable π
-    comp_hypers = [
-        Float64[target_ec50, σ_ec50_prior, target_loghill, σ_hill_prior],  # CHARM
-        Float64[_median(log_doses), σ_ec50_prior, 0.0, σ_hill_prior],     # AAV (seed at median dose)
-    ]
-    comp_pi = [pi_prior / nf, 0.5]  # CHARM sparse, AAV starts dense
-    comp_params = [zeros(nf, 3), zeros(nf, 3)]
-    comp_params[1][:, 2] .= target_ec50   # CHARM ec50
-    comp_params[1][:, 3] .= target_loghill
-    comp_params[2][:, 2] .= _median(log_doses)  # AAV ec50
-    comp_params[2][:, 3] .= 0.0
-    active_masks = [charm_mask, trues(ns)]  # CHARM: active only; AAV: all
+    πc = pi_charm / nf
+    πa = pi_artifact / nf
 
-    n_threads = max(Threads.nthreads(:default) + 1, nthreads() + 1)
-    n_pars = 1 + 3*K
-    sig_ws = [LBFGSWorkspace(n_pars) for _ in 1:n_threads]
-    pips = zeros(nf, K)
-    sig_lls = zeros(nf)
+    params_charm = zeros(nf, 4)
+    params_artifact = zeros(nf, 4)
+    charm_lls = zeros(nf)
+    artifact_lls = zeros(nf)
+    pips = zeros(nf, 2)
 
-    println("\n--- Fitting K=$K (CHARM + AAV), $n_em EM iterations, $nf genes ---")
-    @printf("  CHARM: EC50≈%.0f active=%d samples, π=%.5f\n",
-            2^target_ec50-1, sum(charm_mask), comp_pi[1])
-    @printf("  AAV:   EC50≈%.0f active=%d samples, π=%.5f\n",
-            2^_median(log_doses)-1, ns, comp_pi[2])
+    println("\n--- Laplace marginal likelihoods ($nf genes) ---")
+    @printf("  CHARM:    EC50≈%.0f Hill≈%.2f σe=%.2f σh=%.2f\n",
+            2^hypers_charm[1]-1, exp(hypers_charm[3]), hypers_charm[2], hypers_charm[4])
+    @printf("  Artifact: EC50≈%.0f Hill≈%.2f σe=%.2f σh=%.2f\n",
+            2^hypers_artifact[1]-1, exp(hypers_artifact[3]), hypers_artifact[2], hypers_artifact[4])
 
-    for em in 1:n_em
-        hypers_mat = vcat([h' for h in comp_hypers]...)
+    Threads.@threads for j in 1:nf
+        counts_j = collect(Float64, cf_act[j, :])
+        log_ref_j = collect(Float64, log_ref_means[j, :])
 
-        # E-step
-        Threads.@threads for j in 1:nf
-            ws = sig_ws[threadid()]
-            x = zeros(n_pars)
-            x[1] = offsets[j]
-            for k in 1:K
-                idx = 1 + (k-1)*3
-                x[idx+1] = comp_params[k][j, 1]
-                x[idx+2] = comp_params[k][j, 2]
-                x[idx+3] = comp_params[k][j, 3]
-            end
+        ml_c, θ_c = _laplace_marginal(counts_j, log_ref_j, ld_act, sf_act,
+                                       phf[j], hypers_charm, zeros(4))
+        charm_lls[j] = isfinite(ml_c) ? ml_c : null_lls[j]
+        params_charm[j, :] .= θ_c
 
-            fg! = (g, p) -> gene_neglogpost_direct_fg!(
-                g, p, view(cf, j, :), view(log_base, j, :),
-                log_doses, sf, phf[j], hypers_mat, active_masks, μ_off, σ_off, σ_emax_prior)
+        ml_a, θ_a = _laplace_marginal(counts_j, log_ref_j, ld_act, sf_act,
+                                       phf[j], hypers_artifact, zeros(4))
+        artifact_lls[j] = isfinite(ml_a) ? ml_a : null_lls[j]
+        params_artifact[j, :] .= θ_a
 
-            lbfgs!(fg!, x, ws; maxiter=50)
-
-            if any(!isfinite, x)
-                x[1] = μ_off
-                for k in 1:K
-                    idx = 1 + (k-1)*3
-                    x[idx+1] = 0.0
-                    x[idx+2] = comp_hypers[k][1]
-                    x[idx+3] = comp_hypers[k][3]
-                end
-            end
-            for k in 1:K
-                idx = 1 + (k-1)*3
-                x[idx+2] = clamp(x[idx+2], comp_hypers[k][1] - 5.0, comp_hypers[k][1] + 5.0)
-                x[idx+3] = clamp(x[idx+3], -5.0, 5.0)
-            end
-
-            offsets[j] = x[1]
-            for k in 1:K
-                idx = 1 + (k-1)*3
-                comp_params[k][j, 1] = x[idx+1]
-                comp_params[k][j, 2] = x[idx+2]
-                comp_params[k][j, 3] = x[idx+3]
-            end
-
-            ll_full = sigmoid_data_loglik_direct(
-                x, view(cf, j, :), view(log_base, j, :),
-                log_doses, sf, phf[j], active_masks)
-            sig_lls[j] = isfinite(ll_full) ? ll_full : null_lls[j]
-
-            # Per-component PIPs
-            for k in 1:K
-                ll_without = sigmoid_data_loglik_direct(
-                    x, view(cf, j, :), view(log_base, j, :),
-                    log_doses, sf, phf[j], active_masks; skip_k=k)
-                Δll_k = ll_full - ll_without
-                log_odds = log(max(comp_pi[k], 1e-10) / max(1 - comp_pi[k], 1e-10)) +
-                           Δll_k - bic_penalty
-                pips[j, k] = _sigmoid(log_odds)
-            end
-        end
-
-        # M-step
-        for k in 1:K
-            n_eff_k = sum(view(pips, :, k))
-            w_k = view(pips, :, k) ./ max(n_eff_k, 1e-10)
-
-            # π: CHARM fixed sparse, AAV data-driven
-            if k == 1
-                comp_pi[k] = pi_prior / nf
-            else
-                comp_pi[k] = (n_eff_k + 1.0) / (nf + 2.0)
-            end
-
-            # EC50 (CHARM anchored, AAV free)
-            ec50_vals = comp_params[k][:, 2]
-            data_μe = sum(w_k .* ec50_vals)
-            if k == 1 && !isempty(model.targets)
-                prior_prec = 1.0 / σ_anchor^2
-                new_μe = (n_eff_k * data_μe + prior_prec * target_ec50) / (n_eff_k + prior_prec)
-            else
-                new_μe = data_μe
-            end
-            data_σe² = sum(w_k .* (ec50_vals .- new_μe).^2)
-            new_σe = clamp(sqrt((n_eff_k * data_σe² + κ_σ * σ_ec50_prior^2) / (n_eff_k + κ_σ)), 0.2, 2.0)
-
-            # Hill (CHARM anchored, AAV free)
-            hill_vals = comp_params[k][:, 3]
-            data_μh = sum(w_k .* hill_vals)
-            if k == 1 && !isempty(model.targets)
-                prior_prec = 1.0 / σ_anchor^2
-                new_μh = (n_eff_k * data_μh + prior_prec * target_loghill) / (n_eff_k + prior_prec)
-            else
-                new_μh = data_μh
-            end
-            data_σh² = sum(w_k .* (hill_vals .- new_μh).^2)
-            new_σh = clamp(sqrt((n_eff_k * data_σh² + κ_σ * σ_hill_prior^2) / (n_eff_k + κ_σ)), 0.1, 1.5)
-
-            comp_hypers[k] = [new_μe, new_σe, new_μh, new_σh]
-        end
-
-        # Diagnostic
-        for k in 1:K
-            h = comp_hypers[k]
-            n_eff_k = sum(view(pips, :, k))
-            label = k == 1 ? "CHARM" : "AAV"
-            @printf("  EM %d %s: π=%.5f EC50≈%.0f Hill≈%.2f σe=%.2f PIP>0.5=%d (n_eff=%.1f)\n",
-                    em, label, comp_pi[k], 2^h[1]-1, exp(h[3]), h[2],
-                    count(>(0.5), view(pips, :, k)), n_eff_k)
-        end
+        # 3-way posterior
+        lw_n = log(1 - πc - πa) + null_lls[j]
+        lw_c = log(πc) + charm_lls[j]
+        lw_a = log(πa) + artifact_lls[j]
+        mx = max(lw_n, lw_c, lw_a)
+        denom = exp(lw_n - mx) + exp(lw_c - mx) + exp(lw_a - mx)
+        pips[j, 1] = exp(lw_c - mx) / denom
+        pips[j, 2] = exp(lw_a - mx) / denom
     end
 
-    # BIC
-    total_ll = sum(sig_lls)
-    n_hyper_params = K * 4 + 2
-    bic = -2 * total_ll + n_hyper_params * log(nf)
+    # Report
+    n_charm = count(>(0.5), pips[:, 1])
+    n_art = count(>(0.5), pips[:, 2])
+    @printf("  CHARM PIP>0.5: %d, Artifact PIP>0.5: %d\n", n_charm, n_art)
 
-    FitResult(pips, offsets, comp_params, comp_hypers,
-              (μ_off, σ_off), comp_pi, K,
-              phf, sf, baseMeans[fi],
-              gene_mask, gnf, null_lls, sig_lls,
-              target_ec50, target_loghill, bic)
+    FitResult(pips, params_charm, params_artifact,
+              hypers_charm, hypers_artifact, πc, πa,
+              phf, sf_act, gene_mask, gnf,
+              null_lls, charm_lls, artifact_lls,
+              target_ec50, target_loghill)
 end
