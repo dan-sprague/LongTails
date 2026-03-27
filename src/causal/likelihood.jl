@@ -241,12 +241,14 @@ end
 
 """
     gene_neglogpost_direct_fg!(G, params, counts, log_base, log_doses, sf, phi,
-                                hypers_all, active_masks, μ_off, σ_off)
+                                hypers_all, active_masks, μ_off, σ_off, σ_emax)
 
 Negative log-posterior with analytical gradient for direct parameterization.
 Returns objective value. If `G !== nothing`, fills gradient in-place.
 
 params layout: [offset, emax_1, log_ec50_1, log_hill_1, ..., emax_K, log_ec50_K, log_hill_K]
+hypers_all: K × 4 matrix [μ_ec50, σ_ec50, μ_hill, σ_hill] per component
+emax has a fixed N(0, σ_emax²) prior (not hierarchical — effect size is per-gene)
 """
 function gene_neglogpost_direct_fg!(G, params::Vector{Float64},
                                      counts::AbstractVector{Float64},
@@ -256,10 +258,12 @@ function gene_neglogpost_direct_fg!(G, params::Vector{Float64},
                                      phi::Float64,
                                      hypers_all::Matrix{Float64},
                                      active_masks::Vector{BitVector},
-                                     μ_off::Float64, σ_off::Float64)
+                                     μ_off::Float64, σ_off::Float64,
+                                     σ_emax::Float64)
     ns = length(counts)
     K = length(active_masks)
     offset = params[1]
+    inv_σemax2 = 1.0 / σ_emax^2
 
     ll = 0.0
     if G !== nothing; G .= 0.0; end
@@ -312,23 +316,24 @@ function gene_neglogpost_direct_fg!(G, params::Vector{Float64},
         G[1] += (offset - μ_off) * inv_σoff2
     end
 
-    # Prior: per-component hierarchical params
+    # Prior: per-component params
     for k in 1:K
         idx = 1 + (k-1)*3
         emax  = params[idx + 1]
         lec50 = params[idx + 2]
         lhill = params[idx + 3]
 
-        μe, σe, μh, σh, μx, σx = hypers_all[k, 1], hypers_all[k, 2],
-                                   hypers_all[k, 3], hypers_all[k, 4],
-                                   hypers_all[k, 5], hypers_all[k, 6]
+        μe, σe = hypers_all[k, 1], hypers_all[k, 2]
+        μh, σh = hypers_all[k, 3], hypers_all[k, 4]
 
+        # ec50, hill: hierarchical N(μ, σ²)
         prior += -0.5 * ((lec50 - μe) / σe)^2
         prior += -0.5 * ((lhill - μh) / σh)^2
-        prior += -0.5 * ((emax  - μx) / σx)^2
+        # emax: fixed N(0, σ_emax²) — not hierarchical
+        prior += -0.5 * emax^2 * inv_σemax2
 
         if G !== nothing
-            G[idx + 1] += (emax  - μx) / σx^2
+            G[idx + 1] += emax * inv_σemax2
             G[idx + 2] += (lec50 - μe) / σe^2
             G[idx + 3] += (lhill - μh) / σh^2
         end

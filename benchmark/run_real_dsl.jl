@@ -73,8 +73,8 @@ function main()
     for k in 1:result.n_components
         h = result.hypers[k]
         n_sig = count(>(0.5), result.pips[:, k])
-        @printf("  Component %d: EC50≈%.0f Hill≈%.2f emax≈%.2f π=%.5f (%d genes PIP>0.5)\n",
-                k, 2^h[1]-1, exp(h[3]), h[5], result.pi_estimates[k], n_sig)
+        @printf("  Component %d: EC50≈%.0f Hill≈%.2f σ_ec50=%.2f π=%.5f (%d genes PIP>0.5)\n",
+                k, 2^h[1]-1, exp(h[3]), h[2], result.pi_estimates[k], n_sig)
     end
 end
 
