@@ -22,6 +22,7 @@ include("causal/check.jl")
 include("causal/likelihood.jl")
 include("causal/fit.jl")
 include("causal/gibbs.jl")
+include("causal/interaction.jl")
 
 # Public API — DESeq2
 export estimate_size_factors, estimate_dispersions
@@ -32,6 +33,7 @@ export fit_dispersion_trend, estimate_dispersions_map
 export @doseresponse, check
 export Sparse, Dense, Hierarchical, PerGene
 export DoseResponseModel, FitResult, GibbsResult, gibbs
+export fit_interaction, InteractionResult
 
 # Public API — L-BFGS
 export LBFGSWorkspace, lbfgs!
