@@ -183,10 +183,18 @@ idx_173 <- which(lut_filt$construct == "PRNP173")
 idx_183 <- which(lut_filt$construct == "PRNP183")
 norm_counts <- counts(dds, normalized = TRUE)
 
+# Get template coefficients for weighting
+charm_coefs <- res_all %>%
+  filter(gene %in% charm_hits) %>%
+  select(gene, coef) %>%
+  distinct(gene, .keep_all = TRUE)
+
 data_3pl <- tibble()
 for (gene in charm_hits) {
   gid <- res_all %>% filter(gene == !!gene) %>% pull(gene_id) %>% `[`(1)
   if (!(gid %in% rownames(norm_counts))) next
+
+  gene_coef <- charm_coefs %>% filter(gene == !!gene) %>% pull(coef)
 
   for (i in seq_along(idx_173)) {
     si <- idx_173[i]
@@ -198,7 +206,8 @@ for (gene in charm_hits) {
     data_3pl <- bind_rows(data_3pl, tibble(
       gene = gene,
       logdose = log2(d + 1),
-      logratio = log_ratio
+      logratio = log_ratio,
+      prnp_weight = gene_coef
     ))
   }
 }
@@ -208,12 +217,18 @@ data_3pl <- data_3pl %>% mutate(gene = factor(gene))
 cat(sprintf("Data: %d observations, %d genes\n",
             nrow(data_3pl), length(unique(data_3pl$gene))))
 
+# Weight summary
+w_summary <- data_3pl %>% distinct(gene, prnp_weight) %>% arrange(desc(prnp_weight))
+cat(sprintf("Weights (PRNP coef): min=%.3f median=%.3f max=%.3f\n",
+            min(w_summary$prnp_weight), median(w_summary$prnp_weight),
+            max(w_summary$prnp_weight)))
+
 # brms 3PL: logratio ~ offset + emax * inv_logit(logdose - logecfifty)
 # Hierarchy on logecfifty (shared EC50) and emax (shared effect distribution)
 
-# 3PL (Hill=1 fixed)
+# 3PL (Hill=1 fixed), weighted by PRNP template coefficient
 formula_3pl <- bf(
-  logratio ~ offset + emax * inv_logit(logdose - logecfifty),
+  logratio | weights(prnp_weight) ~ offset + emax * inv_logit(logdose - logecfifty),
   offset ~ 1 + (1 | gene),
   emax ~ 1 + (1 | gene),
   logecfifty ~ 1 + (1 | gene),
@@ -283,6 +298,28 @@ for (i in 1:nrow(gene_est)) {
 # Hierarchical SDs
 cat("\n── Hierarchical SDs ──\n")
 print(VarCorr(fit_3pl))
+
+# ── Correlation between weight and fitted parameters ──
+cat("\n── Weight vs parameter correlations ──\n")
+
+gene_est <- gene_est %>%
+  left_join(charm_coefs, by = "gene")
+
+cat(sprintf("  cor(weight, emax):    %.4f\n", cor(gene_est$coef, gene_est$emax)))
+cat(sprintf("  cor(weight, logec50): %.4f\n", cor(gene_est$coef, gene_est$logec50)))
+cat(sprintf("  cor(weight, pct_kd):  %.4f\n", cor(gene_est$coef, gene_est$pct_kd)))
+
+# Show scatter: weight vs EC50
+cat("\nWeight vs EC50 (top 20 by weight):\n")
+cat(sprintf("  %-15s %8s %8s %10s\n", "Gene", "weight", "logEC50", "EC50(MOI)"))
+cat(strrep("-", 50), "\n")
+top_by_weight <- gene_est %>% arrange(desc(coef)) %>% head(20)
+for (i in 1:nrow(top_by_weight)) {
+  r <- top_by_weight[i, ]
+  tp <- ifelse(r$gene %in% TPS, "***", "")
+  cat(sprintf("  %-15s %8.4f %8.2f %10.0f %s\n",
+              r$gene, r$coef, r$logec50, r$ec50_moi, tp))
+}
 
 cat("\n── Final Summary ──\n")
 cat(sprintf("Stage 1: %d genes tested, %d at FDR<0.05\n",
