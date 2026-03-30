@@ -7,7 +7,6 @@
 
 suppressMessages(library(DESeq2))
 library(tidyverse)
-library(brms)
 
 # ══════════════════════════════════════════════════════════════════════════════
 # Load data
@@ -58,6 +57,9 @@ cat("── Stage 1: PRNP template test ──\n")
 prnp_id <- expr_raw$gene_id[which(expr_raw$gene_name == "PRNP")[1]]
 unique_mois <- sort(unique(lut_filt$MOI))
 
+# PRNP template: unit sigmoid evaluated at each dose
+# Fit PRNP's EC50 from its observed log2(active/ref), then use
+# sigmoid(logdose - logec50) as the template. Ranges [0, 1].
 prnp_fc <- numeric(length(unique_mois))
 for (di in seq_along(unique_mois)) {
   d <- unique_mois[di]
@@ -67,10 +69,30 @@ for (di in seq_along(unique_mois)) {
                        max(mean(count_mat[prnp_id, ref_idx]), 0.5))
 }
 
+# Fit PRNP EC50 via NLS on the observed FCs
+logdoses <- log2(unique_mois + 1)
+prnp_frac <- 2^prnp_fc  # fraction of baseline
+prnp_nls <- nls(frac ~ 1 + emax / (1 + exp(-(logdose - logec50))),
+                data = data.frame(logdose = logdoses, frac = prnp_frac),
+                start = list(emax = -0.9, logec50 = 12),
+                control = nls.control(maxiter = 200, warnOnly = TRUE))
+prnp_logec50 <- coef(prnp_nls)["logec50"]
+
+# Unit sigmoid template: sigmoid(logdose - PRNP_EC50), ranges [0, 1]
+# 0 at low dose, 1 at high dose — each dose contributes proportionally
+prnp_sigmoid <- 1 / (1 + exp(-(logdoses - prnp_logec50)))
+
+cat(sprintf("PRNP EC50: %.0f MOI (log2 = %.2f)\n", 2^prnp_logec50 - 1, prnp_logec50))
+cat(sprintf("Unit sigmoid template: %s\n",
+            paste(sprintf("%.3f", prnp_sigmoid), collapse = ", ")))
+cat(sprintf("Raw FC template:       %s\n",
+            paste(sprintf("%.3f", prnp_fc), collapse = ", ")))
+
 prnp_shape <- numeric(nrow(lut_filt))
 for (i in seq_len(nrow(lut_filt))) {
   if (lut_filt$construct[i] == "PRNP173") {
-    prnp_shape[i] <- prnp_fc[which(unique_mois == lut_filt$MOI[i])]
+    di <- which(unique_mois == lut_filt$MOI[i])
+    prnp_shape[i] <- prnp_sigmoid[di]
   }
 }
 
@@ -88,242 +110,354 @@ dds <- dds[keep, ]
 dds <- DESeq(dds, test = "LRT", reduced = ~ construct + dose, quiet = TRUE)
 cat(sprintf("  Genes tested: %d\n", nrow(dds)))
 
+# Shrink the prnp_shape coefficient (ashr works with LRT unlike apeglm)
+cat("  Shrinking coefficients with ashr...\n")
+coef_shrunk <- lfcShrink(dds, coef = "prnp_shape", type = "ashr", quiet = TRUE)
+
 # ══════════════════════════════════════════════════════════════════════════════
-# Stage 2: Empirical Bayes local FDR on z-scores
+# Stage 2: Jonckheere-Terpstra monotone trend test (active construct)
 # ══════════════════════════════════════════════════════════════════════════════
 
-cat("\n── Stage 2: Empirical Bayes local FDR ──\n")
+cat("\n── Stage 2: Monotone trend test ──\n")
+
+# Jonckheere-Terpstra test for decreasing trend across ordered dose groups.
+# JT statistic = sum of Mann-Whitney U_{ij} for all i < j (ordered groups).
+# One-sided test: H1 = monotone decrease (low dose > high dose).
+
+norm_counts_full <- counts(dds, normalized = TRUE)
+act_samples <- which(lut_filt$construct == "PRNP173")
+act_doses <- lut_filt$MOI[act_samples]
+dose_order <- sort(unique(act_doses))  # increasing dose
+n_dose <- length(dose_order)
+dose_groups_idx <- lapply(dose_order, function(d) which(act_doses == d))
+
+jonckheere_test <- function(y) {
+  # y = normalized counts for active construct samples
+  # Groups ordered by increasing dose; test for decreasing expression
+  # Count pairs where observation in lower dose > observation in higher dose
+  J <- 0
+  N <- length(y)
+  for (i in 1:(n_dose - 1)) {
+    for (j in (i + 1):n_dose) {
+      for (a in dose_groups_idx[[i]]) {
+        for (b in dose_groups_idx[[j]]) {
+          if (y[a] > y[b]) J <- J + 1
+          else if (y[a] == y[b]) J <- J + 0.5
+        }
+      }
+    }
+  }
+  # Under H0: E[J] and Var[J]
+  nk <- sapply(dose_groups_idx, length)
+  N_total <- sum(nk)
+  E_J <- (N_total^2 - sum(nk^2)) / 4
+  # Variance (no ties approximation)
+  Var_J <- (N_total^2 * (2 * N_total + 3) - sum(nk^2 * (2 * nk + 3))) / 72
+  if (Var_J <= 0) return(1)
+  z <- (J - E_J) / sqrt(Var_J)
+  # Return z-score; caller decides direction
+  z
+}
+
+gene_ids_tested <- rownames(norm_counts_full)
+n_tested <- length(gene_ids_tested)
+jt_z <- rep(0, n_tested)
+names(jt_z) <- gene_ids_tested
+
+cat(sprintf("  Running JT test on %d genes across %d dose levels...\n",
+            n_tested, n_dose))
+t0 <- proc.time()["elapsed"]
+
+for (gi in seq_len(n_tested)) {
+  y <- norm_counts_full[gi, act_samples]
+  if (max(y) < 1) next
+  jt_z[gi] <- jonckheere_test(y)
+}
+
+elapsed <- proc.time()["elapsed"] - t0
+cat(sprintf("  JT test done in %.1f seconds\n", elapsed))
+
+# One-sided p-values: decreasing (large J → large z) and increasing (small J → small z)
+jt_pvals_dec <- pnorm(jt_z, lower.tail = FALSE)  # H1: expression decreases with dose
+jt_pvals_inc <- pnorm(jt_z, lower.tail = TRUE)    # H1: expression increases with dose
+
+jt_fdr_dec <- p.adjust(jt_pvals_dec, method = "BH")
+jt_fdr_inc <- p.adjust(jt_pvals_inc, method = "BH")
+
+cat(sprintf("  Monotone decrease JT FDR < 0.05: %d genes\n", sum(jt_fdr_dec < 0.05)))
+cat(sprintf("  Monotone increase JT FDR < 0.05: %d genes\n", sum(jt_fdr_inc < 0.05)))
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Stage 3: Results table
+# ══════════════════════════════════════════════════════════════════════════════
+
+cat("\n── Stage 3: Results ──\n")
 
 coef_res <- results(dds, name = "prnp_shape")
-z_scores <- coef_res$stat
-z_scores[is.na(z_scores)] <- 0
-coefs <- coef_res$log2FoldChange
+coefs_mle <- coef_res$log2FoldChange
+coefs_mle[is.na(coefs_mle)] <- 0
+coefs <- coef_shrunk$log2FoldChange
 coefs[is.na(coefs)] <- 0
-
-# Estimate π₀ from central density
-# Under null, z ~ N(0,1), so density at 0 = φ(0) = 1/√(2π) ≈ 0.3989
-# Observed density at 0 ≈ π₀ × φ(0) + (1-π₀) × f₁(0)
-# Since f₁(0) is small for real effects, π₀ ≈ f̂(0) / φ(0)
-f_obs <- density(z_scores, bw = "SJ", n = 2048)
-f_at_zero <- approx(f_obs$x, f_obs$y, xout = 0)$y
-pi0 <- min(f_at_zero / dnorm(0), 1)
-cat(sprintf("  π₀ estimate: %.4f (%.1f%% null)\n", pi0, pi0 * 100))
-
-# Local FDR: lfdr(z) = π₀ × φ(z) / f(z)
-f_null <- dnorm(z_scores)
-f_marginal <- approx(f_obs$x, f_obs$y, xout = z_scores, rule = 2)$y
-f_marginal <- pmax(f_marginal, 1e-10)
-
-lfdr <- pmin(pi0 * f_null / f_marginal, 1)
-
-# E-values: expected false positives = N × p-value
-n_genes <- length(z_scores)
-evalues <- n_genes * 2 * pnorm(-abs(z_scores))
-
-cat(sprintf("  lfdr < 0.01: %d\n", sum(lfdr < 0.01)))
-cat(sprintf("  lfdr < 0.05: %d\n", sum(lfdr < 0.05)))
-cat(sprintf("  lfdr < 0.20: %d\n", sum(lfdr < 0.20)))
 
 # Build results table
 res_all <- tibble(
   gene_id = rownames(coef_res),
   gene = ifelse(is.na(gene_display[gene_id]), gene_id, gene_display[gene_id]),
+  coef_mle = coefs_mle,
   coef = coefs,
-  z = z_scores,
   pvalue = coef_res$pvalue,
   fdr = coef_res$padj,
-  lfdr = lfdr,
-  evalue = evalues
+  jt_pval_dec = jt_pvals_dec[rownames(coef_res)],
+  jt_fdr_dec = jt_fdr_dec[rownames(coef_res)],
+  jt_pval_inc = jt_pvals_inc[rownames(coef_res)],
+  jt_fdr_inc = jt_fdr_inc[rownames(coef_res)]
 ) %>%
   arrange(pvalue)
 
 TPS <- c("PRNP", "CXCL1", "CXCL6", "TFPI2", "IL1B")
 
-cat("\n")
-cat(strrep("=", 130), "\n")
-cat(sprintf("%-5s %-15s %8s %8s %12s %10s %10s %10s %4s\n",
-            "Rank", "Gene", "coef", "z", "pvalue", "FDR", "lfdr", "E-value", "TP"))
-cat(strrep("-", 130), "\n")
+# ── Primary off-targets: knockdown ────────────────────────────────────────────
+# With unit sigmoid template (0→1), knockdown genes get NEGATIVE coef
+# (more sigmoid = less expression). Flip sign for display: show |coef|.
 
-for (i in 1:min(50, nrow(res_all))) {
-  r <- res_all[i, ]
+primary <- res_all %>%
+  filter(coef < 0, !is.na(fdr)) %>%
+  arrange(pvalue)
+
+cat("\n")
+cat(strrep("=", 120), "\n")
+cat("PRIMARY OFF-TARGETS (knockdown, coef > 0)\n")
+cat(sprintf("%-5s %-15s %8s %8s %12s %10s %10s %10s %4s\n",
+            "Rank", "Gene", "MLE", "shrunk", "pvalue", "FDR", "JT pval", "JT FDR", "TP"))
+cat(strrep("-", 120), "\n")
+
+for (i in 1:min(50, nrow(primary))) {
+  r <- primary[i, ]
   tp <- ifelse(r$gene %in% TPS, "***", "")
-  cat(sprintf("%-5d %-15s %8.4f %8.2f %12.2e %10.2e %10.4f %10.2e %4s\n",
-              i, r$gene, r$coef, r$z, r$pvalue, r$fdr, r$lfdr, r$evalue, tp))
+  cat(sprintf("%-5d %-15s %8.4f %8.4f %12.2e %10.2e %10.2e %10.2e %4s\n",
+              i, r$gene, r$coef_mle, r$coef, r$pvalue, r$fdr,
+              r$jt_pval_dec, r$jt_fdr_dec, tp))
+}
+
+# ── Secondary off-targets: upregulation (coef < 0, monotone increase) ────────
+
+# Secondary: upregulation = positive coef with unit sigmoid template
+secondary <- res_all %>%
+  filter(coef > 0, !is.na(fdr)) %>%
+  arrange(pvalue)
+
+cat("\n")
+cat(strrep("=", 120), "\n")
+cat("SECONDARY OFF-TARGETS (upregulation, coef < 0)\n")
+cat(sprintf("%-5s %-15s %8s %8s %12s %10s %10s %10s\n",
+            "Rank", "Gene", "MLE", "shrunk", "pvalue", "FDR", "JT pval", "JT FDR"))
+cat(strrep("-", 120), "\n")
+
+for (i in 1:min(30, nrow(secondary))) {
+  r <- secondary[i, ]
+  cat(sprintf("%-5d %-15s %8.4f %8.4f %12.2e %10.2e %10.2e %10.2e\n",
+              i, r$gene, r$coef_mle, r$coef, r$pvalue, r$fdr,
+              r$jt_pval_inc, r$jt_fdr_inc))
 }
 
 cat("\nKNOWN TRUE POSITIVES:\n")
 for (gene in TPS) {
   r <- res_all %>% filter(gene == !!gene)
   if (nrow(r) == 0) next
-  rank <- which(res_all$gene == gene)[1]
-  cat(sprintf("  %-10s coef=%.4f z=%.2f lfdr=%.6f E=%.2e rank=%d\n",
-              gene, r$coef[1], r$z[1], r$lfdr[1], r$evalue[1], rank))
+  rank <- which(primary$gene == gene)[1]
+  cat(sprintf("  %-10s MLE=%.4f shrunk=%.4f FDR=%.2e JT_FDR_dec=%.2e rank=%d\n",
+              gene, r$coef_mle[1], r$coef[1], r$fdr[1], r$jt_fdr_dec[1], rank))
 }
 
 # ══════════════════════════════════════════════════════════════════════════════
 # Stage 3: Mixed-effects 3PL on confirmed hits (excluding PRNP)
 # ══════════════════════════════════════════════════════════════════════════════
 
-cat("\n── Stage 3: Hierarchical 3PL on confirmed hits ──\n")
+cat("\n── Stage 3: Hit selection ──\n")
 
-# Select confirmed CHARM hits: lfdr < 0.05, positive coefficient (PRNP-like direction)
+# Primary CHARM hits (knockdown):
+#   - Template test FDR < 0.05
+#   - Shrunk coefficient > 0.1 (biologically meaningful effect size)
+#   - JT monotone decrease FDR < 0.05 (dose-response shape is real)
 # Exclude PRNP itself since it defines the template
 charm_hits <- res_all %>%
-  filter(fdr < 0.05, lfdr < 0.05, coef > 0.1, gene != "PRNP") %>%
+  filter(fdr < 0.05, coef < -0.1, jt_fdr_dec < 0.05, gene != "PRNP") %>%
   pull(gene)
 
-cat(sprintf("Fitting hierarchical 3PL on %d confirmed hits (excl. PRNP)\n",
-            length(charm_hits)))
+# Secondary off-targets (upregulation):
+#   - Template test FDR < 0.05
+#   - Shrunk coefficient < -0.05
+#   - JT monotone increase FDR < 0.05
+secondary_hits <- res_all %>%
+  filter(fdr < 0.05, coef > 0.05, jt_fdr_inc < 0.05) %>%
+  pull(gene)
 
-# Build reference-normalized data for PRNP173
+n_fdr_pos <- sum(res_all$fdr < 0.05 & res_all$coef < -0.1 & res_all$gene != "PRNP", na.rm = TRUE)
+n_fdr_neg <- sum(res_all$fdr < 0.05 & res_all$coef > 0.05, na.rm = TRUE)
+cat(sprintf("  Primary (knockdown): FDR<0.05 + coef>0.1: %d → + JT dec FDR<0.05: %d\n",
+            n_fdr_pos, length(charm_hits)))
+cat(sprintf("  Secondary (upregulation): FDR<0.05 + coef<-0.05: %d → + JT inc FDR<0.05: %d\n",
+            n_fdr_neg, length(secondary_hits)))
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Stage 4: Per-gene NLS 3PL sigmoid fits
+# ══════════════════════════════════════════════════════════════════════════════
+
+cat("\n── Stage 4: NLS 3PL sigmoid fits ──\n")
+
 lut_173 <- lut_filt %>% filter(construct == "PRNP173")
 lut_183 <- lut_filt %>% filter(construct == "PRNP183")
 idx_173 <- which(lut_filt$construct == "PRNP173")
 idx_183 <- which(lut_filt$construct == "PRNP183")
 norm_counts <- counts(dds, normalized = TRUE)
 
-# Get template coefficients for weighting
-charm_coefs <- res_all %>%
-  filter(gene %in% charm_hits) %>%
-  select(gene, coef) %>%
-  distinct(gene, .keep_all = TRUE)
+# 3PL: frac = 1 + emax / (1 + exp(-(logdose - logec50)))
+fit_nls_3pl <- function(logdose, frac, start_emax = -0.5, start_logec50 = 13) {
+  df <- data.frame(logdose = logdose, frac = frac)
+  tryCatch({
+    nls(frac ~ 1 + emax / (1 + exp(-(logdose - logec50))),
+        data = df,
+        start = list(emax = start_emax, logec50 = start_logec50),
+        control = nls.control(maxiter = 200, warnOnly = TRUE))
+  }, error = function(e) NULL)
+}
 
-data_3pl <- tibble()
-for (gene in charm_hits) {
+# Compute dose-level means (reference-normalized) per gene
+all_hits <- c("PRNP", charm_hits, secondary_hits)
+
+gene_est <- tibble()
+for (gene in all_hits) {
   gid <- res_all %>% filter(gene == !!gene) %>% pull(gene_id) %>% `[`(1)
   if (!(gid %in% rownames(norm_counts))) next
 
-  gene_coef <- charm_coefs %>% filter(gene == !!gene) %>% pull(coef)
-
-  for (i in seq_along(idx_173)) {
-    si <- idx_173[i]
-    d <- lut_173$MOI[i]
+  # Reference-normalized dose means
+  dose_means <- sapply(sort(unique(lut_173$MOI)), function(d) {
+    act_idx <- idx_173[lut_173$MOI == d]
     ref_idx <- idx_183[lut_183$MOI == d]
-    ref_mean <- max(mean(norm_counts[gid, ref_idx]), 0.1)
-    log_ratio <- log2(max(norm_counts[gid, si], 0.5) / ref_mean)
+    act_mean <- mean(norm_counts[gid, act_idx])
+    ref_mean <- max(mean(norm_counts[gid, ref_idx]), 0.5)
+    act_mean / ref_mean
+  })
+  baseline <- dose_means[1]
+  frac_norm <- dose_means / baseline
 
-    data_3pl <- bind_rows(data_3pl, tibble(
-      gene = gene,
-      logdose = log2(d + 1),
-      logratio = log_ratio,
-      prnp_weight = gene_coef
-    ))
-  }
+  # Raw active dose means
+  act_means <- sapply(sort(unique(lut_173$MOI)), function(d) {
+    mean(norm_counts[gid, idx_173[lut_173$MOI == d]])
+  })
+  frac_act <- act_means / act_means[1]
+
+  logdoses <- log2(sort(unique(lut_173$MOI)) + 1)
+
+  # Direction-appropriate starting values
+  shrunk <- res_all %>% filter(gene == !!gene) %>% pull(coef) %>% `[`(1)
+  start_e <- ifelse(shrunk >= 0, -0.5, 0.5)
+
+  fit_norm <- fit_nls_3pl(logdoses, frac_norm, start_emax = start_e)
+  fit_act <- fit_nls_3pl(logdoses, frac_act, start_emax = start_e)
+
+  co_norm <- if (!is.null(fit_norm)) coef(fit_norm) else c(emax = NA, logec50 = NA)
+  co_act <- if (!is.null(fit_act)) coef(fit_act) else c(emax = NA, logec50 = NA)
+
+  gene_est <- bind_rows(gene_est, tibble(
+    gene = gene,
+    coef = shrunk,
+    type = ifelse(shrunk >= 0, "primary", "secondary"),
+    emax_norm = co_norm["emax"],
+    logec50_norm = co_norm["logec50"],
+    ec50_moi_norm = 2^co_norm["logec50"] - 1,
+    pct_kd_norm = (1 - (1 + co_norm["emax"])) * 100,
+    emax_act = co_act["emax"],
+    logec50_act = co_act["logec50"],
+    ec50_moi_act = 2^co_act["logec50"] - 1,
+    pct_kd_act = (1 - (1 + co_act["emax"])) * 100
+  ))
 }
 
-data_3pl <- data_3pl %>% mutate(gene = factor(gene))
+# ── Compute KD at PRNP EC50 ───────────────────────────────────────────────────
+# At the therapeutic dose (PRNP EC50), what is each off-target's knockdown?
+# sigmoid: frac = 1 + emax / (1 + exp(-(logdose - logec50)))
+# KD = -emax / (1 + exp(-(logdose_prnp_ec50 - logec50_gene)))
 
-cat(sprintf("Data: %d observations, %d genes\n",
-            nrow(data_3pl), length(unique(data_3pl$gene))))
+prnp_row <- gene_est %>% filter(gene == "PRNP")
+prnp_logec50 <- prnp_row$logec50_norm
+prnp_ec50_moi <- 2^prnp_logec50 - 1
 
-# Weight summary
-w_summary <- data_3pl %>% distinct(gene, prnp_weight) %>% arrange(desc(prnp_weight))
-cat(sprintf("Weights (PRNP coef): min=%.3f median=%.3f max=%.3f\n",
-            min(w_summary$prnp_weight), median(w_summary$prnp_weight),
-            max(w_summary$prnp_weight)))
-
-# brms 3PL: logratio ~ offset + emax * inv_logit(logdose - logecfifty)
-# Hierarchy on logecfifty (shared EC50) and emax (shared effect distribution)
-
-# 3PL (Hill=1 fixed), weighted by PRNP template coefficient
-formula_3pl <- bf(
-  logratio | weights(prnp_weight) ~ offset + emax * inv_logit(logdose - logecfifty),
-  offset ~ 1 + (1 | gene),
-  emax ~ 1 + (1 | gene),
-  logecfifty ~ 1 + (1 | gene),
-  nl = TRUE
-)
-
-priors <- c(
-  prior(normal(0, 0.5), nlpar = "offset"),
-  prior(normal(-1.5, 1), nlpar = "emax"),
-  prior(normal(13, 2), nlpar = "logecfifty"),
-  prior(exponential(2), class = "sd", nlpar = "offset"),
-  prior(exponential(1), class = "sd", nlpar = "emax"),
-  prior(exponential(1), class = "sd", nlpar = "logecfifty")
-)
-
-cat("\nFitting brms hierarchical 3PL (Hill=1)...\n")
-
-fit_3pl <- brm(
-  formula_3pl,
-  data = data_3pl,
-  family = gaussian(),
-  prior = priors,
-  chains = 4, cores = 4,
-  iter = 4000, warmup = 1500,
-  seed = 42,
-  control = list(adapt_delta = 0.95, max_treedepth = 12),
-  silent = 2, refresh = 0
-)
-
-cat("\n── Model Summary ──\n")
-print(summary(fit_3pl))
-
-# Population-level estimates
-fixef_df <- fixef(fit_3pl)
-pop_ec50 <- fixef_df["logecfifty_Intercept", "Estimate"]
-pop_emax <- fixef_df["emax_Intercept", "Estimate"]
-cat(sprintf("\nPopulation EC50: 2^%.2f - 1 = %.0f MOI\n", pop_ec50, 2^pop_ec50 - 1))
-cat(sprintf("Population Emax: %.3f (%.1f%% knockdown)\n",
-            pop_emax, (1 - 2^pop_emax) * 100))
-cat(sprintf("Population Hill: 1 (fixed)\n"))
-
-# Per-gene estimates
-ranef_df <- ranef(fit_3pl)
-gene_est <- tibble(gene = levels(data_3pl$gene)) %>%
-  mutate(
-    emax = fixef_df["emax_Intercept", "Estimate"] +
-           ranef_df$gene[gene, "Estimate", "emax_Intercept"],
-    logec50 = fixef_df["logecfifty_Intercept", "Estimate"] +
-              ranef_df$gene[gene, "Estimate", "logecfifty_Intercept"],
-    ec50_moi = 2^logec50 - 1,
-    pct_kd = (1 - 2^emax) * 100
-  ) %>%
-  arrange(emax)
-
-cat("\n── Per-gene estimates (shrunk toward population) ──\n")
-cat(sprintf("%-15s %8s %8s %10s %8s %4s\n",
-            "Gene", "emax", "logEC50", "EC50(MOI)", "pct_kd", "TP"))
-cat(strrep("-", 60), "\n")
-
-for (i in 1:nrow(gene_est)) {
-  r <- gene_est[i, ]
-  tp <- ifelse(r$gene %in% TPS, "***", "")
-  cat(sprintf("%-15s %8.3f %8.2f %10.0f %7.1f%% %4s\n",
-              r$gene, r$emax, r$logec50, r$ec50_moi, r$pct_kd, tp))
+sigmoid_at <- function(emax, logec50, logdose) {
+  1 + emax / (1 + exp(-(logdose - logec50)))
 }
-
-# Hierarchical SDs
-cat("\n── Hierarchical SDs ──\n")
-print(VarCorr(fit_3pl))
-
-# ── Correlation between weight and fitted parameters ──
-cat("\n── Weight vs parameter correlations ──\n")
 
 gene_est <- gene_est %>%
-  left_join(charm_coefs, by = "gene")
+  mutate(
+    # Fraction of baseline at PRNP EC50 (ref-normalized)
+    frac_at_prnp_ec50 = sigmoid_at(emax_norm, logec50_norm, prnp_logec50),
+    # % KD at PRNP EC50
+    pct_kd_at_prnp_ec50 = (1 - frac_at_prnp_ec50) * 100
+  )
 
-cat(sprintf("  cor(weight, emax):    %.4f\n", cor(gene_est$coef, gene_est$emax)))
-cat(sprintf("  cor(weight, logec50): %.4f\n", cor(gene_est$coef, gene_est$logec50)))
-cat(sprintf("  cor(weight, pct_kd):  %.4f\n", cor(gene_est$coef, gene_est$pct_kd)))
+cat(sprintf("\nPRNP EC50 (ref-normalized): %.0f MOI (log2 = %.2f)\n",
+            prnp_ec50_moi, prnp_logec50))
+cat(sprintf("PRNP KD at its own EC50: %.1f%% (by definition ≈50%%)\n",
+            gene_est %>% filter(gene == "PRNP") %>% pull(pct_kd_at_prnp_ec50)))
 
-# Show scatter: weight vs EC50
-cat("\nWeight vs EC50 (top 20 by weight):\n")
-cat(sprintf("  %-15s %8s %8s %10s\n", "Gene", "weight", "logEC50", "EC50(MOI)"))
-cat(strrep("-", 50), "\n")
-top_by_weight <- gene_est %>% arrange(desc(coef)) %>% head(20)
-for (i in 1:nrow(top_by_weight)) {
-  r <- top_by_weight[i, ]
+# Display primary hits
+primary_est <- gene_est %>% filter(type == "primary") %>% arrange(emax_norm)
+
+cat("\n── Primary off-targets (NLS per-gene fits) ──\n")
+cat(sprintf("%-15s %8s %10s %8s %12s %4s\n",
+            "Gene", "emax", "EC50 (MOI)", "max KD",
+            "KD@PRNP_EC50", "TP"))
+cat(strrep("-", 70), "\n")
+
+for (i in 1:nrow(primary_est)) {
+  r <- primary_est[i, ]
   tp <- ifelse(r$gene %in% TPS, "***", "")
-  cat(sprintf("  %-15s %8.4f %8.2f %10.0f %s\n",
-              r$gene, r$coef, r$logec50, r$ec50_moi, tp))
+  cat(sprintf("%-15s %8.3f %10.0f %7.1f%% %11.1f%% %4s\n",
+              r$gene, r$emax_norm, r$ec50_moi_norm, r$pct_kd_norm,
+              r$pct_kd_at_prnp_ec50, tp))
+}
+
+# Summary stats
+offtarget_primary <- primary_est %>% filter(gene != "PRNP")
+cat(sprintf("\n── Off-target KD at PRNP EC50 (%.0f MOI) ──\n", prnp_ec50_moi))
+cat(sprintf("  PRNP:       %5.1f%% KD (by definition ≈50%%)\n",
+            primary_est %>% filter(gene == "PRNP") %>% pull(pct_kd_at_prnp_ec50)))
+cat(sprintf("  Off-target median: %5.1f%% KD\n", median(offtarget_primary$pct_kd_at_prnp_ec50, na.rm = TRUE)))
+cat(sprintf("  Off-target max:    %5.1f%% KD (%s)\n",
+            max(offtarget_primary$pct_kd_at_prnp_ec50, na.rm = TRUE),
+            offtarget_primary$gene[which.max(offtarget_primary$pct_kd_at_prnp_ec50)]))
+cat(sprintf("  Off-target mean:   %5.1f%% KD\n", mean(offtarget_primary$pct_kd_at_prnp_ec50, na.rm = TRUE)))
+cat(sprintf("  Genes with >10%% KD at PRNP EC50: %d / %d\n",
+            sum(offtarget_primary$pct_kd_at_prnp_ec50 > 10, na.rm = TRUE),
+            nrow(offtarget_primary)))
+cat(sprintf("  Genes with >20%% KD at PRNP EC50: %d / %d\n",
+            sum(offtarget_primary$pct_kd_at_prnp_ec50 > 20, na.rm = TRUE),
+            nrow(offtarget_primary)))
+
+# Display secondary hits
+secondary_est <- gene_est %>% filter(type == "secondary") %>% arrange(desc(emax_norm))
+
+if (nrow(secondary_est) > 0) {
+  cat("\n── Secondary off-targets (upregulation, NLS per-gene fits) ──\n")
+  cat(sprintf("%-15s %8s %8s %10s %8s %8s %10s %8s\n",
+              "Gene", "emax_n", "EC50_n", "MOI_n", "pct_n",
+              "emax_r", "EC50_r", "pct_r"))
+  cat(strrep("-", 100), "\n")
+
+  for (i in 1:nrow(secondary_est)) {
+    r <- secondary_est[i, ]
+    cat(sprintf("%-15s %8.3f %8.2f %10.0f %7.1f%% %8.3f %10.0f %7.1f%%\n",
+                r$gene, r$emax_norm, r$logec50_norm, r$ec50_moi_norm, r$pct_kd_norm,
+                r$emax_act, r$ec50_moi_act, r$pct_kd_act))
+  }
 }
 
 cat("\n── Final Summary ──\n")
 cat(sprintf("Stage 1: %d genes tested, %d at FDR<0.05\n",
-            n_genes, sum(res_all$fdr < 0.05, na.rm = TRUE)))
-cat(sprintf("Stage 2: π₀=%.4f, %d at lfdr<0.05\n", pi0, sum(lfdr < 0.05)))
-cat(sprintf("Stage 3: %d genes fit, population EC50≈%.0f MOI\n",
-            length(charm_hits), 2^pop_ec50 - 1))
+            nrow(res_all), sum(res_all$fdr < 0.05, na.rm = TRUE)))
+cat(sprintf("Stage 2: %d monotone decrease, %d monotone increase (JT FDR<0.05)\n",
+            sum(res_all$jt_fdr_dec < 0.05, na.rm = TRUE),
+            sum(res_all$jt_fdr_inc < 0.05, na.rm = TRUE)))
+cat(sprintf("Stage 3: %d primary hits (knockdown), %d secondary hits (upregulation)\n",
+            length(charm_hits), length(secondary_hits)))
+cat(sprintf("Stage 4: NLS 3PL fits on %d genes\n", nrow(gene_est)))

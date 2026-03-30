@@ -420,7 +420,8 @@ function estimate_dispersions_map(α_mle::Vector{Float64}, baseMeans::Vector{Flo
     n_samples = size(K, 1)
     n_genes = length(α_mle)
 
-    # Estimate prior variance
+    # Estimate prior variance using MAD (robust to outliers, matching DESeq2)
+    # DESeq2 uses an adjusted profile likelihood, but MAD² is a good approximation
     log_resid = Float64[]
     for j in 1:n_genes
         α_tr = dispersion_trend(baseMeans[j], a0, a1)
@@ -429,7 +430,8 @@ function estimate_dispersions_map(α_mle::Vector{Float64}, baseMeans::Vector{Flo
             push!(log_resid, r)
         end
     end
-    σ²_prior = max(var_manual(log_resid), 0.25)
+    mad_val = _mad(log_resid)
+    σ²_prior = max(mad_val^2, 0.25)
 
     α_map = Vector{Float64}(undef, n_genes)
     counts_cols = [K[:, j] for j in 1:n_genes]
