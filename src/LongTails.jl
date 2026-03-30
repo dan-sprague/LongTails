@@ -38,4 +38,20 @@ export fit_interaction, InteractionResult
 # Public API — L-BFGS
 export LBFGSWorkspace, lbfgs!
 
+# CHARM off-target detection
+include("charm/types.jl")
+include("charm/profiles.jl")
+include("charm/sigmoid.jl")
+include("charm/nmf.jl")
+include("charm/io.jl")
+include("charm/mixture.jl")
+
+# Public API — CHARM
+export CharmData, NMFResult, SigmoidFit, EMResult
+export load_charm_data
+export dose_level_means, ref_normalized_profile, fold_change_matrix
+export fit_sigmoid, fit_charm_shape, sigmoid_at
+export run_nmf, learn_tox_shapes
+export em_mixture
+
 end # module LongTails
