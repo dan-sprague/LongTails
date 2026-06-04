@@ -1,1 +1,0 @@
-cmd = benchmark/charm_offtargets_genes.txt human benchmark/homer_output/ -start -2000 -end 500
