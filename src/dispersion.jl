@@ -651,13 +651,6 @@ function estimate_dispersions_map(α_mle::Vector{Float64}, baseMeans::Vector{Flo
     return α_map, σ²_prior, varLogDispEsts
 end
 
-function var_manual(x::Vector{Float64})
-    n = length(x)
-    n <= 1 && return 0.0
-    m = sum(x) / n
-    sum((xi - m)^2 for xi in x) / (n - 1)
-end
-
 # =============================================================================
 # Step 5: Outlier detection
 # =============================================================================
