@@ -10,18 +10,18 @@ include("specfun.jl")
 include("math.jl")
 include("negbin.jl")
 include("lbfgs.jl")
+include("validation.jl")
 
 # DESeq2 pipeline
 include("size_factors.jl")
 include("dispersion.jl")
+include("glmgampoi.jl")   # fast Gamma-Poisson dispersion (fitType=:glmgampoi)
 
-# Causal dose-response layer
-include("causal/types.jl")
-include("causal/dsl.jl")
-include("causal/check.jl")
-include("causal/likelihood.jl")
-include("causal/fit.jl")
-include("causal/gibbs.jl")
+# Differential expression — formula interface + Wald/LRT on the NB-GLM
+include("deg.jl")
+include("apeglm.jl")   # apeGLM LFC shrinkage (used by deg(..., shrink=true))
+
+# Constrained interaction model (CHARM reference-subtraction)
 include("causal/interaction.jl")
 
 # Public API — DESeq2
@@ -29,10 +29,10 @@ export estimate_size_factors, estimate_dispersions
 export dispersion_mom, estimate_dispersions_gene
 export fit_dispersion_trend, estimate_dispersions_map
 
-# Public API — Causal DSL
-export @doseresponse, check
-export Sparse, Dense, Hierarchical, PerGene
-export DoseResponseModel, FitResult, GibbsResult, gibbs
+# Public API — differential expression
+export @deg, deg, DEGResult, vst, @vst
+
+# Public API — constrained interaction model
 export fit_interaction, InteractionResult
 
 # Public API — L-BFGS

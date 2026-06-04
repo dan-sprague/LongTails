@@ -2,7 +2,7 @@
 
 julia_version = "1.12.5"
 manifest_format = "2.0"
-project_hash = "6d94ca5e8731ce78002a291bded6b7a3ac0747be"
+project_hash = "02f6592b8caf318aab501f242bdaf7b3e896fbdd"
 
 [[deps.ADTypes]]
 git-tree-sha1 = "f7304359109c768cf32dc5fa2d371565bb63b68a"
@@ -417,7 +417,7 @@ uuid = "56ddb016-857b-54e1-b83d-db4d58db5568"
 version = "1.11.0"
 
 [[deps.LongTails]]
-deps = ["ADTypes", "CategoricalArrays", "DataFrames", "DelimitedFiles", "Distributions", "ForwardDiff", "GLM", "LinearAlgebra", "Optim", "Printf", "Random", "SpecialFunctions", "Test"]
+deps = ["ADTypes", "CategoricalArrays", "DataFrames", "DelimitedFiles", "Distributions", "ForwardDiff", "GLM", "LinearAlgebra", "Optim", "Printf", "Random", "SpecialFunctions", "Statistics", "StatsModels", "Test"]
 path = "."
 uuid = "4a9bd78c-840b-43c3-9913-62966dfd2db7"
 version = "0.1.0"

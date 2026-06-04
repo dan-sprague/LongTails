@@ -380,10 +380,12 @@ function fit_interaction(K_act::Matrix{<:Real}, K_ref::Matrix{<:Real},
     println("Computing null LLs (additive: construct + dose, no interaction)...")
     null_lls = zeros(nf)
 
-    @threads for idx in 1:nf
-        μ_local = Vector{Float64}(undef, ns_total)
-        _fit_mu!(μ_local, counts_stacked[idx], X_shared, sf_all, αf[idx])
-        null_lls[idx] = _nb_loglik_interaction(counts_stacked[idx], μ_local, sf_all, αf[idx])
+    let scratch = [DispScratch(ns_total, size(X_shared, 2)) for _ in 1:Base.Threads.maxthreadid()]
+        @threads :static for idx in 1:nf
+            s = scratch[threadid()]
+            _fit_mu!(counts_stacked[idx], X_shared, sf_all, αf[idx], s)
+            null_lls[idx] = _nb_loglik_interaction(counts_stacked[idx], s.mu_hat, sf_all, αf[idx])
+        end
     end
 
     # =========================================================================

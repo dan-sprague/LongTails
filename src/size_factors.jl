@@ -3,13 +3,19 @@
 # =============================================================================
 
 """
-    estimate_size_factors(K::Matrix{<:Real})
+    estimate_size_factors(K::Matrix{<:Real}; stabilize::Bool=false)
 
 DESeq2's median-of-ratios normalization.
 Input: n_samples × n_genes count matrix.
 Returns: vector of size factors (length n_samples).
+
+`stabilize=false` matches DESeq2's default `estimateSizeFactorsForMatrix(type="ratio")`,
+which returns the raw median-of-ratios factors. DESeq2 only rescales the factors to a
+geometric mean of 1 when external `geoMeans` are supplied (`incomingGeoMeans`, core.R:574-576);
+pass `stabilize=true` to reproduce that convention.
 """
-function estimate_size_factors(K::Matrix{<:Real})
+function estimate_size_factors(K::Matrix{<:Real}; stabilize::Bool=false)
+    _check_counts(K)
     n_samples, n_genes = size(K)
 
     # Log geometric mean per gene (across samples)
@@ -43,10 +49,11 @@ function estimate_size_factors(K::Matrix{<:Real})
         log_sf[i] = nr > 0 ? _median(view(ratios_buf, 1:nr)) : 0.0
     end
 
-    # Exponentiate and normalize (geometric mean of sf = 1)
     sf = exp.(log_sf)
-    geo = exp(sum(log, sf) / n_samples)
-    sf ./= geo
+    if stabilize
+        # stabilize size factors to have geometric mean of 1 (DESeq2 core.R:576)
+        sf ./= exp(sum(log, sf) / n_samples)
+    end
 
     return sf
 end
